@@ -6,7 +6,8 @@
   "settings": {
     "dockMode": "ring",
     "dockAnimMs": 340,
-    "animations": "full"
+    "animations": "full",
+    "autoOpenOnDuplicate": true
   },
   "items": [
     {

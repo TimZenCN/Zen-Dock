@@ -200,6 +200,8 @@ Exit codes: `0` ok, `1` error, `2` hub not running. `--no-color` or `NO_COLOR` d
 
 **Start deduplication.** Port checks can't see duplicate instances without a port, or ones still booting. So before spawning, the hub scans full command lines (PowerShell + CIM) and **adopts** a matching process instead of spawning another. Matching uses a fingerprint: executable name plus every argument token, order-independent, slashes normalized. Disable per item with `"dedupe": false`.
 
+**Opening the page on a repeated start.** Starting a service that is already running (or adopting it via dedupe) never spawns a second instance; if it has a web page, the hub opens it: the real URL captured from output (`urlFrom`) wins, then the configured `url`, then `http://127.0.0.1:<port>/` when a port is set. If none of those exist it skips and says so in the CLI and the item log. Turn it off with the `autoOpenOnDuplicate` setting (on by default) via `zd settings autoOpenOnDuplicate=false` or the settings pane.
+
 **Adoption.** Restart the hub and running services survive: a pid recorded in `hub.state.json` that's still alive gets adopted; otherwise the port is looked up via `netstat -ano` and the process is marked `external: true`.
 
 **Encoding.** Child output is split on `\n` at the byte level and then decoded, falling back from strict UTF-8 to GBK — so GBK `.bat` files and Chinese output from PowerShell 5.1 both come through intact. Python gets `PYTHONUTF8=1` and `-u` for real-time output.

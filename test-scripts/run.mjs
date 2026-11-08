@@ -99,6 +99,7 @@ step('JS 语法', () => nodeCheck(listJs()));
 step('Python 语法', pyCheck);
 step('日志落盘', () => runTest('logs.mjs'));
 step('服务指纹匹配', () => runTest('dedupe.mjs'));
+step('重复启动打开地址', () => runTest('auto-open.mjs'));
 
 // ---- 需要 hub 的部分 ----
 

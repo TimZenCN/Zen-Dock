@@ -200,6 +200,8 @@ zd --json list | jq '.items[] | select(.runtime.status == "running") | .id'
 
 **启动去重。** 端口探活看不见「不带端口的重复实例」和「卡在启动阶段的重复实例」。所以启动前额外扫一次全量命令行（PowerShell + CIM），发现同一条命令已经在跑就**接管**而不是再 spawn 一个。匹配用命令行指纹：可执行体名 + 全部参数 token，顺序无关、正反斜杠归一化。要关掉给 item 加 `"dedupe": false`。
 
+**重复启动自动开页面。** 对一个已经在跑的服务再执行 `start`（或命中接管）时，不会重启新实例；如果它有 Web 页面，会顺手打开：优先日志里抓到的真实地址（`urlFrom`），其次配置的 `url`，最后按 `port` 访问 `http://127.0.0.1:<port>/`。三者都没有就跳过，并在命令行和日志里说明。设置项 `autoOpenOnDuplicate`（默认开启）可以关掉，`zd settings autoOpenOnDuplicate=false` 或设置页里改。
+
 **接管。** hub 重启后之前跑着的服务不会丢：`hub.state.json` 记的 pid 还活着就直接接管；pid 对不上就按端口反查 `netstat -ano`，标 `external: true`。
 
 **编码。** 子进程输出按字节找 `\n` 再解码，UTF-8 严格解码失败自动回退 GBK——GBK 的 `.bat` 和 PowerShell 5.1 的中文输出都不乱码。Python 单独设 `PYTHONUTF8=1` + `-u` 保证实时输出。
