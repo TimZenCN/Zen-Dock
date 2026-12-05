@@ -1,70 +1,91 @@
-// 服务去重端到端验证：node test-scripts/dedupe-e2e.mjs
-//
-// 场景：进程已经在跑，但 Zen-Dock 的 runtime 状态里没有它（手工启动过、
-// 状态文件被清掉、或者上次崩溃没来得及记录）。点「启动」时应该接管这个
-// 进程，而不是再起一个同命令的第二个。
-//
-// 会临时改写 hub.state.json，结束时还原。
-
+// 真实子进程验证接管、并发启动和停止，状态只写入临时目录。
+import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { readFile, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import net from 'node:net';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { ServiceManager } from '../lib/services.js';
 import { LogStore } from '../lib/logs.js';
 
-const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-const STATE = path.join(ROOT, 'hub.state.json');
-const CODE = 'setTimeout(()=>{},300000)'; // 跑五分钟的哑进程，命令行唯一
-
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-let pass = 0;
-let fail = 0;
-function check(name, got, want) {
-  const ok = got === want;
-  ok ? pass++ : fail++;
-  console.log(`${ok ? 'ok  ' : 'FAIL'}  ${name}${ok ? '' : `  got=${got} want=${want}`}`);
-}
-
-const backup = await readFile(STATE, 'utf8').catch(() => null);
-
-// 1. 手工起一个"已经在跑"的同命令进程，模拟状态丢失的残留实例
-const manual = spawn(process.execPath, ['-e', CODE], { stdio: 'ignore', windowsHide: true });
-await sleep(900);
-console.log(`手工进程 pid=${manual.pid}`);
-
+const dir = await mkdtemp(path.join(tmpdir(), 'zd-service-'));
+const stateFile = path.join(dir, 'state.json');
+const code = 'setTimeout(()=>{},300000)';
+const marker = randomUUID();
+const base = {
+  id: 'dedupe', kind: 'service', name: '去重', cmd: process.execPath,
+  args: ['-e', code, marker],
+};
+const concurrent = { ...base, id: 'concurrent', args: ['-e', code, marker + '-parallel'], dedupe: false };
+const config = { items: [base, concurrent], settings: { autoOpenOnDuplicate: false } };
 const logs = new LogStore({ maxLines: 200 });
-const mgr = new ServiceManager({ config: { items: [], startTimeoutMs: 8000 }, logs });
+const mgr = new ServiceManager({ config, logs, stateFile });
+const manual = spawn(base.cmd, base.args, { stdio: 'ignore', windowsHide: true });
+const decoyArgs = ['-e', code, randomUUID()];
+const decoy = spawn(base.cmd, decoyArgs, { stdio: 'ignore', windowsHide: true });
+let recovery;
 
-const base = { kind: 'service', name: 'dup', cmd: 'node', args: ['-e', CODE] };
+try {
+  await Promise.all([once(manual, 'spawn'), once(decoy, 'spawn')]);
+  await writeFile(stateFile, JSON.stringify({ [base.id]: { pid: decoy.pid } }));
+  await mgr.init();
+  assert.equal(mgr.get(base.id).pid, null, '拒绝接管命令不匹配的 PID');
+  const taken = await mgr.start(base);
+  assert.equal(taken.pid, manual.pid);
+  assert.equal(taken.external, true);
 
-// 2. 默认去重：应该接管，不 spawn
-const st = await mgr.start({ ...base, id: 'dup-test' });
-console.log(`接管结果 status=${st.status} pid=${st.pid} external=${st.external}`);
-check('状态为 running', st.status, 'running');
-check('接管的是已有进程', st.pid, manual.pid);
-check('标记为外部进程', st.external, true);
-check('没有 spawn 新进程', mgr.children.size, 0);
-check('日志说明是接管', logs.lines('dup-test').some((e) => e.text.includes('直接接管')), true);
+  const bypass = { ...base, id: 'bypass', dedupe: false };
+  const independent = await mgr.start(bypass);
+  assert.notEqual(independent.pid, manual.pid);
+  await mgr.stop(bypass.id);
 
-// 3. dedupe:false 时应该真的再起一个（保留逃生口）
-const st2 = await mgr.start({ ...base, id: 'dup-test2', dedupe: false });
-console.log(`关掉去重 status=${st2.status} pid=${st2.pid}`);
-check('关掉去重后真的新起了进程', st2.pid !== manual.pid, true);
-check('确实 spawn 了一个', mgr.children.size, 1);
+  const [first, second] = await Promise.all([mgr.start(concurrent), mgr.start(concurrent)]);
+  assert.ok(first.pid);
+  assert.equal(second.pid, first.pid);
+  assert.equal(second.alreadyRunning, true);
 
-// 4. 清理
-await mgr.stop('dup-test2');
-await mgr.stop('dup-test');
-manual.kill();
-await sleep(300);
+  const restarted = await mgr.restart(concurrent);
+  assert.equal(restarted.status, 'running');
+  assert.notEqual(restarted.pid, first.pid);
 
-if (backup === null) {
-  await writeFile(STATE, '{}\n', 'utf8');
-} else {
-  await writeFile(STATE, backup, 'utf8');
+  config.items = [];
+  mgr.syncItems();
+  assert.equal(mgr.get(base.id).pid, manual.pid, '热重载移除后仍能管理进程');
+  assert.ok((await mgr.stopAll()).every((result) => !result.error));
+  await mgr.shutdown();
+  assert.deepEqual(JSON.parse(await readFile(stateFile, 'utf8')), {});
+  assert.equal(decoy.exitCode, null, '无关进程没有被停止');
+
+  const socket = net.createServer();
+  socket.listen(0, '127.0.0.1');
+  await once(socket, 'listening');
+  const { port } = socket.address();
+  await new Promise((resolve) => socket.close(resolve));
+
+  const cold = { ...base, id: 'cold', args: decoyArgs, port, startTimeoutMs: 500 };
+  const recoveryState = path.join(dir, 'recovery.json');
+  await writeFile(recoveryState, JSON.stringify({ [cold.id]: { pid: decoy.pid } }));
+  recovery = new ServiceManager({ config: { items: [cold] }, logs, stateFile: recoveryState });
+  await recovery.init();
+  const limit = AbortSignal.timeout(20000);
+  while (recovery.get(cold.id).status === 'starting') {
+    await once(recovery, 'change', { signal: limit });
+  }
+  assert.equal(recovery.get(cold.id).status, 'failed', '接管后未就绪应在超时后结束 starting');
+  assert.equal(recovery.get(cold.id).pid, decoy.pid, '未就绪的进程仍可停止');
+  await recovery.stop(cold.id);
+  console.log('接管身份与就绪超时、并发启停、重启、热重载和状态清理通过');
+} finally {
+  try {
+    await recovery?.stopAll();
+    await recovery?.shutdown();
+    await mgr.stopAll();
+    await mgr.shutdown();
+  } finally {
+    manual.kill();
+    decoy.kill();
+    await rm(dir, { recursive: true, force: true });
+  }
 }
-
-console.log(`\n${pass} passed, ${fail} failed`);
-process.exit(fail ? 1 : 0);

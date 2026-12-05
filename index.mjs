@@ -3,14 +3,14 @@
 // 零依赖，node index.mjs 直接跑。
 
 import { spawn } from 'node:child_process';
-import path from 'node:path';
-import { loadConfig, CONFIG_PATH, ROOT } from './lib/config.js';
+import { readFileSync } from 'node:fs';
+import { loadConfig, ROOT, DATA_ROOT, CONFIG_PATH, LOG_ROOT } from './lib/config.js';
 import { LogStore } from './lib/logs.js';
 import { ServiceManager } from './lib/services.js';
 import { ScriptRunner } from './lib/scripts.js';
 import { createHub } from './lib/server.js';
 
-const VERSION = '0.1.0';
+const { version: VERSION } = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
 
 function parseArgv(argv) {
   const out = { open: true };
@@ -54,19 +54,20 @@ try {
 }
 if (args.port) config.port = args.port;
 if (args.host) config.host = args.host;
+if (DATA_ROOT !== ROOT) process.chdir(DATA_ROOT);
 
 // 日志同时进内存（给 SSE 回放）和落盘（hub 重启后还能翻）。
 // 落盘目录固定 logs/，和 shell/*.log（外壳自己的日志）分开。
 const logs = new LogStore({
   maxLines: config.logLines,
-  dir: path.join(ROOT, 'logs'),
+  dir: LOG_ROOT,
 });
 const services = new ServiceManager({ config, logs });
 const scripts = new ScriptRunner({ config, logs });
 
 await services.init();
 
-const hub = createHub({ config, services, scripts, logs });
+const hub = createHub({ config, services, scripts, logs, shutdown: () => shutdown('restart') });
 
 let addr;
 try {
@@ -101,8 +102,8 @@ async function shutdown(signal) {
   if (closing) return;
   closing = true;
   console.log(`\n[${signal}] 正在退出…`);
-  await services.shutdown();
   await hub.close();
+  await services.shutdown();
   logs.close(); // 把攒着没刷的日志写盘
   process.exit(0);
 }

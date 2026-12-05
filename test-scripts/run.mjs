@@ -2,7 +2,7 @@
 // test-scripts/run.mjs —— 统一测试入口
 //
 //   npm test            跑离线部分（语法 + 单元测试），不需要 hub、不需要 .venv
-//   npm run test:all    再加上需要 hub 的端到端冒烟
+//   npm run test:all    再加上回环通信、独立 hub 和真实进程测试
 //
 // 分层的原因：语法和单元测试在任何机器上都该能跑（CI 就跑这个），
 // 端到端要起进程、要 Windows 桌面环境，只能本地跑。
@@ -82,34 +82,48 @@ function runTest(file) {
   console.log(`  ✓ ${file}  ${last}`);
 }
 
-async function hubAlive() {
-  try {
-    const res = await fetch('http://127.0.0.1:7717/api/state', {
-      signal: AbortSignal.timeout(1500),
-    });
-    return res.ok;
-  } catch {
-    return false;
-  }
-}
-
 // ---- 离线部分 ----
 
 step('JS 语法', () => nodeCheck(listJs()));
 step('Python 语法', pyCheck);
 step('日志落盘', () => runTest('logs.mjs'));
 step('服务指纹匹配', () => runTest('dedupe.mjs'));
+step('服务生命周期', () => runTest('service-lifecycle.mjs'));
 step('重复启动打开地址', () => runTest('auto-open.mjs'));
+step('Web 主题', () => runTest('theme-web.mjs'));
+step('安装版配置与导入', () => runTest('installed-config.mjs'));
+step('桌面主题', () => {
+  if (!existsSync(VENV_PY)) {
+    console.log('  – 跳过（没有现成的 .venv Python）');
+    return;
+  }
+  const out = run(VENV_PY, [path.join('test-scripts', 'test_theme.py')]);
+  const summary = out.trimEnd().split('\n').find((line) => /^Ran \d+ tests?/.test(line));
+  console.log(`  ✓ test_theme.py  ${summary || '通过'}`);
+});
 
-// ---- 需要 hub 的部分 ----
+// ---- 隔离端到端 ----
 
 if (process.argv.includes('--all')) {
-  if (!(await hubAlive())) {
-    console.log('\n── 端到端冒烟\n  – 跳过（hub 没在跑，先 node index.mjs）');
+  step('hub 身份识别与安全重启', () => runTest('hub-identity.mjs'));
+  step('条目生命周期 HTTP', () => runTest('item-lifecycle.mjs'));
+  step('日志订阅 HTTP 与客户端', () => runTest('log-streams.mjs'));
+  step('桌面单实例与静默唤醒', () => {
+    const python = existsSync(VENV_PY) ? VENV_PY : process.platform === 'win32' ? 'python' : 'python3';
+    try {
+      run(python, [path.join('test-scripts', 'test_desktop_lifecycle.py')]);
+      console.log('  ✓ test_desktop_lifecycle.py 通过');
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      console.log('  – 跳过（找不到 Python）');
+    }
+  });
+  if (process.platform === 'win32') {
+    step('独立 hub 配置事务与三种 shell 冒烟', () => runTest('smoke.mjs'));
   } else {
-    step('三种 shell 冒烟', () => runTest('smoke.mjs'));
-    step('服务启动去重', () => runTest('dedupe-e2e.mjs'));
+    console.log('\n── 三种 shell 冒烟\n  – 跳过（需要 Windows）');
   }
+  step('服务接管与启停', () => runTest('dedupe-e2e.mjs'));
 }
 
 console.log(`\n${failed === 0 ? '✓ 全过' : '✗ 有失败'}  ${passed} 组通过 / ${failed} 组失败`);

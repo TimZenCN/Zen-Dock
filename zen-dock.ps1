@@ -36,47 +36,31 @@ if (-not $nodeVersion) {
   exit 1
 }
 
-# figure out which port we will listen on (default 7717, overridable via --port)
-$port = 7717
-for ($i = 0; $i -lt $RestArgs.Count; $i++) {
-  if ($RestArgs[$i] -eq "--port" -and $i + 1 -lt $RestArgs.Count) {
-    $port = [int]$RestArgs[$i + 1]
-  }
-}
-
-function Get-PidOnPort([int]$p) {
-  $rows = netstat -ano | Select-String -Pattern ":$p\s" | Select-String -Pattern "LISTENING"
-  foreach ($row in $rows) {
-    $cols = ($row.Line.Trim() -split '\s+')
-    if ($cols.Length -ge 5) {
-      $candidate = 0
-      if ([int]::TryParse($cols[-1], [ref]$candidate)) { return $candidate }
-    }
-  }
-  return $null
-}
-
-$existing = Get-PidOnPort $port
-if ($existing) {
-  if ($Restart) {
-    Write-Host "[zen-dock] port $port is held by pid $existing, stopping it (-Restart)" -ForegroundColor Yellow
-    try { & taskkill /PID $existing /T /F | Out-Null } catch { }
-    Start-Sleep -Milliseconds 700
-  } else {
-    Write-Host "[zen-dock] port $port is already in use (pid $existing)." -ForegroundColor Yellow
-    Write-Host "           run again with -Restart to replace it, or pass --port <n>." -ForegroundColor Yellow
-    Read-Host "Press Enter to close"
-    exit 1
-  }
-}
-
 $nodeArgs = @($entry)
 if ($NoOpen) { $nodeArgs += "--no-open" }
 if ($RestArgs.Count -gt 0) { $nodeArgs += $RestArgs }
 
+if ($RestArgs -contains "--help" -or $RestArgs -contains "-h") {
+  & $nodeCmd @nodeArgs
+  exit $LASTEXITCODE
+}
+
+$prepareArgs = @(Join-Path $toolDir "bin/prepare-hub.mjs")
+if ($Restart) { $prepareArgs += "--stop" }
+else { $prepareArgs += "--open-existing" }
+if ($NoOpen) { $prepareArgs += "--no-open" }
+if ($RestArgs.Count -gt 0) { $prepareArgs += $RestArgs }
+$status = & $nodeCmd @prepareArgs
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+if ($status -contains "running") {
+  Write-Host "[zen-dock] reusing the running hub." -ForegroundColor Cyan
+  exit 0
+}
+
 Write-Host "[zen-dock] node $nodeVersion, starting..." -ForegroundColor Cyan
 & $nodeCmd @nodeArgs
+$exitCode = $LASTEXITCODE
 
 Write-Host ""
 Write-Host "[zen-dock] stopped." -ForegroundColor DarkGray
-Read-Host "Press Enter to close"
+exit $exitCode

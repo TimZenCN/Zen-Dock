@@ -1,0 +1,9 @@
+-r ../shell/requirements.txt
+numpy==2.5.4
+Pillow==13.0.0
+pystray==0.19.5
+pywebview==6.2.1
+pythonnet==3.2.1
+clr_loader==0.3.1
+PyInstaller==6.17.0
+pyinstaller-hooks-contrib==2025.10

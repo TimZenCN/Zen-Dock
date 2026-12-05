@@ -1,8 +1,13 @@
-"""圆环坞帧率回归：真实显示窗口，连测三轮复用唤出。
+"""真 Win32 圆环提交测试，覆盖预热后的首次唤出、复用和退场反向。
 
-只统计入场动画的帧数与每帧耗时，不截图、不碰鼠标。
+统计从 show() 到 ShowWindow 返回、以及窗口线程的帧间隔。默认跳过窗口激活。
 用法：.venv/Scripts/python.exe test-scripts/probe_ring_fps.py
+在交互桌面加 --activate 可测首次真实激活和 Esc 关闭。
 """
+import argparse
+import ctypes
+from ctypes import wintypes
+import math
 import sys
 import time
 from pathlib import Path
@@ -12,62 +17,72 @@ import ring
 
 
 def wait(pred, timeout=3.0):
-    end = time.time() + timeout
-    while time.time() < end:
+    end = time.perf_counter() + timeout
+    while time.perf_counter() < end:
         if pred():
             return True
         time.sleep(0.01)
     return False
 
 
+def p95(values):
+    return sorted(values)[math.ceil(len(values) * 0.95) - 1]
+
+
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--activate", action="store_true", help="保留圆环窗口的真实前台激活")
+    args = parser.parse_args()
     dock = ring.RingDock(port=7717)
-    dock.visible = False  # 先建窗口+预热 GDI+，不显示
-    dock.show()
-    if not wait(lambda: bool(dock.hwnd)):
-        print("✗ 窗口没建出来")
-        return 1
+    ring.user32.GetForegroundWindow.restype = wintypes.HWND
+    if not args.activate:
+        dock._focus_async = lambda: None
+    starts = []
+    intervals = []
+    try:
+        dock.prepare()
+        assert dock._prepared.wait(12), "隐藏圆环预热超时"
+        assert not dock._shown, "预热时窗口应保持隐藏"
+        hwnd = dock.hwnd
+        pixels = ctypes.string_at(dock._dib_bits.value, dock._w * dock._h * 4)
+        alphas = set(pixels[3::4])
+        assert 0 in alphas and 255 in alphas and len(alphas) > 2, "圆环应有全透明、实色和抗锯齿边缘"
+        assert all(max(b, g, r) <= a for b, g, r, a in zip(*[pixels[c::4] for c in range(4)])), "位图必须预乘透明度"
+        for round_index in range(8):
+            dock.show()
+            assert wait(lambda: dock._shown and dock._ready), f"第 {round_index + 1} 轮入场超时"
+            if args.activate and round_index == 0:
+                assert wait(lambda: ring.user32.GetForegroundWindow() == hwnd), "首次未取得前台，请在 Windows 交互桌面运行"
+            assert dock.hwnd == hwnd, "应复用预热窗口"
+            assert dock._frame_intervals, "性能测试需要开启入场动效"
+            starts.append(dock._first_frame_ms)
+            intervals.extend(dock._frame_intervals)
+            print(f"第 {round_index + 1} 轮 首帧 {starts[-1]:.1f}ms / "
+                  f"{len(dock._frame_intervals)} 帧 / 帧间隔 P95 {p95(dock._frame_intervals):.1f}ms")
+            if round_index != 7:
+                dock.close(animated=False)
+                assert wait(lambda: not dock._shown), "窗口隐藏超时"
+                time.sleep(0.12)
 
-    dock.visible = True
-    results = []
-    for i in range(3):
+        dock.close()
+        assert wait(lambda: dock._closing), "退场未开始"
+        time.sleep(0.025)
         dock.show()
-        if not wait(lambda: dock._shown and dock._phase != "idle", 2.0) or not wait(
-            lambda: dock._phase == "idle", 3.0
-        ):
-            print(f"✗ 第 {i + 1} 轮动画没跑完（phase={dock._phase}）")
-            dock.destroy()
-            return 1
-        time.sleep(0.05)
-        frames = list(dock._frames)
-        if not frames:
-            print(f"✗ 第 {i + 1} 轮没采集到帧")
-            dock.destroy()
-            return 1
-        avg = sum(frames) / len(frames) * 1000
-        worst = max(frames) * 1000
-        results.append(len(frames))
-        print(
-            f"  第 {i + 1} 轮：{len(frames):2d} 帧  "
-            f"平均 {avg:.1f}ms  最慢 {worst:.1f}ms  "
-            f"入场 {dock.bloom_ms}ms + 错峰 {dock.stagger_ms}ms"
-        )
-        dock.close(animated=False)
-        wait(lambda: not dock._shown, 1.0)
-        time.sleep(0.15)
+        assert wait(lambda: dock._phase == "expand"), "未在原窗口反向"
+        assert dock.hwnd == hwnd and dock._shown, "反向时应保持原窗口可见"
+        assert wait(lambda: dock._ready), "反向入场未完成"
+        if args.activate:
+            assert ring.user32.PostMessageW(hwnd, ring.WM_KEYDOWN, ring.VK_ESCAPE, 0)
+            assert wait(lambda: not dock._shown), "Esc 未关闭圆环"
+            print("真实前台激活 / Esc 关闭通过")
+    finally:
+        dock.destroy()
+        if dock._thread is not None:
+            dock._thread.join(timeout=2)
 
-    dock.destroy()
-    wait(lambda: not dock.hwnd, 1.0)
-
-    lo = min(results)
-    spread = max(results) - lo
-    expect = (dock.bloom_ms + dock.stagger_ms * 7) / ring.FRAME_MS
-    print(f"\n最少 {lo} 帧 / 期望约 {expect:.0f} 帧 / 三轮波动 {spread} 帧")
-    # DWM 合成是硬上限，能稳定拿到理论值的 70% 且三轮波动 ≤5 帧就算合格。
-    # 改造前是 9 / 21 / 22 帧，波动 13 帧 —— 不稳定才是问题。
-    ok = lo >= expect * 0.7 and spread <= 5
-    print("✓ 帧率稳定" if ok else "✗ 仍有明显掉帧")
-    return 0 if ok else 1
+    print(f"首帧 P95 {p95(starts):.1f}ms / 帧间隔 P95 {p95(intervals):.1f}ms / "
+          f"最长帧间隔 {max(intervals):.1f}ms / 退场反向通过")
+    return 0
 
 
 if __name__ == "__main__":

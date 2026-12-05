@@ -37,11 +37,12 @@ import threading
 import time
 import urllib.request
 from ctypes import wintypes
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-CONFIG = ROOT / "hub.config.json"
-LOG_FILE = ROOT / "shell" / "desktop.log"
+import theme
+from runtime_paths import CONFIG, SHELL_DATA
+from windows_clr import load_clr
+
+LOG_FILE = SHELL_DATA / "desktop.log"
 
 # ---- 几何：必须和 panel.js 的 RING_CSS / RING_JS 保持一致 ----
 RING_W = RING_H = 400
@@ -54,7 +55,7 @@ SECTOR_GAP_DEG = 2.0
 MAX_SLOTS = 8
 HOME = "__home"
 
-# ---- 配色：照抄 RING_CSS，改这里就等于改坞的皮肤 ----
+# ---- 配色兜底：正常由 theme.py 按桌面区域生成；取色失败时才用这组值 ----
 SECTOR = "#161b26"
 SECTOR_HOVER = "#1f2a3a"
 SECTOR_RUNNING = "#1a2431"
@@ -84,6 +85,10 @@ FRAME_MS = 15
 HOVER_MS = 120               # hover 颜色渐变时长
 HOVER_STEPS = 8              # 渐变量化级数，让 brush 缓存能一直命中
 IDLE_POLL_MS = 120           # 无动画时的消息轮询间隔
+SNAPSHOT_POLL_S = 0.35
+STATE_REFRESH_S = 0.7
+PALETTE_REFRESH_S = 3.0
+FIRST_FRAME_MS = FRAME_MS * 0.8
 
 # 缓动曲线：退场是入场的严格镜像，视觉上「进得弹、退得也弹」。
 BACK_C1 = 1.70158
@@ -100,6 +105,7 @@ user32 = ctypes.windll.user32
 gdi32 = ctypes.windll.gdi32
 kernel32 = ctypes.windll.kernel32
 winmm = ctypes.windll.winmm
+imm32 = ctypes.windll.imm32
 
 WS_POPUP = 0x80000000
 WS_EX_LAYERED = 0x00080000
@@ -107,7 +113,7 @@ WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_TOPMOST = 0x00000008
 CS_HREDRAW = 0x0002
 CS_VREDRAW = 0x0001
-SW_SHOWNORMAL = 1
+SW_SHOWNOACTIVATE = 8
 SW_HIDE = 0
 ULW_ALPHA = 0x00000002
 AC_SRC_OVER = 0
@@ -257,6 +263,8 @@ user32.CreateWindowExW.restype = wintypes.HWND
 
 user32.RegisterClassExW.argtypes = [ctypes.POINTER(WNDCLASSEXW)]
 user32.RegisterClassExW.restype = wintypes.WORD
+user32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HINSTANCE]
+user32.UnregisterClassW.restype = wintypes.BOOL
 
 user32.DefWindowProcW.argtypes = [
     wintypes.HWND,
@@ -313,9 +321,13 @@ user32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT, ctype
 user32.SetTimer.restype = ctypes.c_size_t
 user32.KillTimer.argtypes = [wintypes.HWND, ctypes.c_size_t]
 user32.DestroyWindow.argtypes = [wintypes.HWND]
+user32.IsWindow.argtypes = [wintypes.HWND]
+user32.IsWindow.restype = wintypes.BOOL
 user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
 user32.SetForegroundWindow.argtypes = [wintypes.HWND]
 user32.SetFocus.argtypes = [wintypes.HWND]
+imm32.ImmAssociateContextEx.argtypes = [wintypes.HWND, wintypes.HANDLE, wintypes.DWORD]
+imm32.ImmAssociateContextEx.restype = wintypes.BOOL
 user32.SetWindowRgn.argtypes = [wintypes.HWND, wintypes.HANDLE, wintypes.BOOL]
 user32.SetWindowPos.argtypes = [
     wintypes.HWND,
@@ -541,10 +553,10 @@ def _load_gdip():
     with _gdip_lock:
         if _gdip:
             return _gdip
-        import clr
+        clr = load_clr()
 
         clr.AddReference("System.Drawing")
-        from System import Array
+        from System import Array, IntPtr
         from System.Drawing import (
             Bitmap,
             Color,
@@ -560,8 +572,8 @@ def _load_gdip():
             StringFormat,
             StringFormatFlags,
         )
-        from System.Drawing.Drawing2D import GraphicsPath, LineCap, LineJoin, Matrix, SmoothingMode
-        from System.Drawing.Imaging import ImageLockMode, PixelFormat
+        from System.Drawing.Drawing2D import FlushIntention, GraphicsPath, LineCap, LineJoin, Matrix, SmoothingMode
+        from System.Drawing.Imaging import PixelFormat
 
         _gdip.update(
             Array=Array,
@@ -569,9 +581,11 @@ def _load_gdip():
             Color=Color,
             Font=Font,
             FontStyle=FontStyle,
+            FlushIntention=FlushIntention,
             Graphics=Graphics,
             GraphicsPath=GraphicsPath,
             GraphicsUnit=GraphicsUnit,
+            IntPtr=IntPtr,
             LineCap=LineCap,
             LineJoin=LineJoin,
             StringFormatFlags=StringFormatFlags,
@@ -583,7 +597,6 @@ def _load_gdip():
             StringFormat=StringFormat,
             Matrix=Matrix,
             SmoothingMode=SmoothingMode,
-            ImageLockMode=ImageLockMode,
             PixelFormat=PixelFormat,
         )
         return _gdip
@@ -652,29 +665,26 @@ def _http(path: str, port: int, method: str = "GET", body=None, timeout: float =
     return json.loads(raw) if raw else {}
 
 
-def build_slots(port: int) -> list:
+def build_slots(port: int, *, offline: bool = False) -> list:
     """从 /api/state 组装坞上要显示的东西。
 
     主页永远在 12 点，后面按 dockItems 的顺序排。拿不到数据就退回配置里
     的 id 列表（只有名字、没有状态色），至少环是完整的，不会出现空环。
     """
     items, settings = [], {}
-    try:
-        data = _http("/api/state", port, timeout=0.8)
-        items = data.get("items") or []
-        settings = data.get("settings") or {}
-    except Exception as e:
-        log(f"拉状态失败，用配置兜底：{type(e).__name__}: {e}")
-        settings = read_settings()
+    data = None
+    if not offline:
         try:
-            cfg = json.loads(CONFIG.read_text(encoding="utf-8"))
-            items = [
-                {"id": i.get("id"), "name": i.get("name") or i.get("id"),
-                 "kind": i.get("kind", "service"), "runtime": {}}
-                for i in cfg.get("items") or []
-            ]
+            data = _http("/api/state", port, timeout=0.8)
         except Exception:
-            items = []
+            pass
+    if data is None:
+        try:
+            data = json.loads(CONFIG.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+    items = data.get("items") or []
+    settings = data.get("settings") or {}
 
     picked = settings.get("dockItems")
     if picked is None:
@@ -709,8 +719,8 @@ class RingDock:
     对外只有 show() / close() / is_open，全部线程安全（close 只 PostMessage）。
     """
 
-    _class_name = "ZenDockRing"
-    _class_atom = None
+    # Windows can call a class procedure until the class is unregistered.
+    _registered_callbacks = {}
 
     def __init__(self, port: int, on_home=None, on_logs=None, on_closed=None):
         self.port = port
@@ -720,6 +730,20 @@ class RingDock:
 
         self.hwnd = 0
         self._thread = None
+        self._start_lock = threading.Lock()
+        self._prepared = threading.Event()
+        self._show_requested = False
+        self._destroyed = threading.Event()
+        self._snapshot_wake = threading.Event()
+        self._snapshot_thread = None
+        self._slot_snapshot = None
+        self._palette_snapshot = None
+        self._reveal_generation = 0
+        self._request_time = 0.0
+        self._first_frame_ms = 0.0
+        self._hit_region = None
+        self._class_name = f"ZenDockRing_{id(self):x}"
+        self._class_hinstance = None
         self._slots = []
         self._count = 1
         self._hover = -1
@@ -728,10 +752,16 @@ class RingDock:
         self._scale = 1.0
         self._w = RING_W
         self._h = RING_H
+        self._x = 0
+        self._y = 0
 
         self._phase = "idle"    # idle / bloom / collapse
         self._t0 = 0.0
         self._frames = []       # 每帧绘制+提交的耗时，用来诊断卡顿
+        self._frame_intervals = []
+        self._frame_elapsed_ms = 0.0
+        self._transition_from = None
+        self._transition_ms = 0
         self._next_frame_at = 0.0
         self._last_tick = 0.0
         self._hi_res = False    # timeBeginPeriod 是否已配对开启
@@ -747,15 +777,22 @@ class RingDock:
         self._closing = False
         self._ready = False     # 焦点稳定后才会开启失焦关闭
         self._shown = False     # 当前是否可见
+        self._pending_resume = False  # 收起途中又被唤出，等隐藏完再复用
         self.visible = True     # 测试时可以关掉，只跑创建/绘制链路
         self.pos_override = None  # 测试时固定窗口位置，别跟着鼠标跑
-        self._wndproc_ref = None
         self._memdc = 0
         self._dib = 0
         self._dib_bits = None
         self._dib_size = (0, 0)
         self._bitmap = None
         self._graphics = None
+
+        # 自适应配色：每次从隐藏进入可见时算一次，动画期间只读缓存。
+        self._palette = None
+        self._ring_colors = None
+        # Before adaptive colors are sampled, preserve the opaque fill used by
+        # offscreen render probes. The real reveal replaces this with palette alpha.
+        self._fill_alpha = 1.0
 
         # 绘制缓存。每帧重建 GDI+ 对象是卡顿的根源 —— 400×400 的位图上
         # 8 块扇形 × (GraphicsPath + SolidBrush + Pen + 图标路径) 就是几十个
@@ -770,19 +807,33 @@ class RingDock:
 
     # ---- 对外 ----
 
-    def show(self) -> None:
-        """唤出。窗口是常驻复用的 —— 第二次起只是重新拉数据 + 重播动画。
+    def prepare(self) -> None:
+        """后台创建隐藏窗口、绘制表面和唤出时使用的数据快照。"""
+        self._start(reveal=False)
 
-        为什么不每次新建窗口：GDI+ / pythonnet 的冷加载要 800ms 以上，全花在
-        第一次 `clr.AddReference("System.Drawing")` 上。窗口和绘制表面留着，
-        后续唤出就只剩"拉一次 state + 画一帧"，几十毫秒。
-        """
-        hwnd = self.hwnd
-        if hwnd and self._thread and self._thread.is_alive():
+    def show(self) -> None:
+        self._start(reveal=self.visible)
+
+    def _start(self, *, reveal: bool) -> None:
+        with self._start_lock:
+            if self._destroyed.is_set():
+                return
+            if reveal:
+                self._request_time = time.perf_counter()
+            if self._snapshot_thread is None:
+                self._snapshot_thread = threading.Thread(target=self._refresh_snapshots, name="zd-ring-data", daemon=True)
+                self._snapshot_thread.start()
+            if not self._thread or not self._thread.is_alive():
+                self._show_requested = reveal
+                self._prepared.clear()
+                self._thread = threading.Thread(target=self._run, name="zd-ring", daemon=True)
+                self._thread.start()
+                return
+            hwnd = self.hwnd
+            if reveal and not hwnd:
+                self._show_requested = True
+        if reveal and hwnd:
             user32.PostMessageW(hwnd, WM_ZD_SHOW, 0, 0)
-            return
-        self._thread = threading.Thread(target=self._run, name="zd-ring", daemon=True)
-        self._thread.start()
 
     def close(self, animated: bool = True) -> None:
         hwnd = self.hwnd
@@ -795,6 +846,8 @@ class RingDock:
 
     def destroy(self) -> None:
         """真销毁。进程退出时调，否则窗口线程会吊着。"""
+        self._destroyed.set()
+        self._snapshot_wake.set()
         hwnd = self.hwnd
         if not hwnd:
             return
@@ -812,6 +865,14 @@ class RingDock:
     def _run(self) -> None:
         try:
             self._create()
+            self._prepared.set()
+            with self._start_lock:
+                reveal = self._show_requested
+                self._show_requested = False
+            if self._destroyed.is_set():
+                return
+            if reveal:
+                self._resume()
             self._loop()
         except Exception as e:
             import traceback
@@ -821,6 +882,8 @@ class RingDock:
         finally:
             self._release()
             self.hwnd = 0
+            self._hit_region = None
+            self._shown = self._closing = self._ready = self._pending_resume = False
             if self.on_closed:
                 try:
                     self.on_closed()
@@ -829,34 +892,29 @@ class RingDock:
 
     def _create(self) -> None:
         t_start = time.perf_counter()
-
-        # 数据先拿到，再开窗口。顺序反了就是"空环"的成因。
-        self._load_anim()
-        self._slots = build_slots(self.port)
+        self._slots = self._slot_snapshot or build_slots(self.port, offline=True)
         self._count = len(self._slots)
 
         x, y, w, h, scale = self._target_rect()
         self._scale = scale
         self._w, self._h = w, h
+        self._x, self._y = x, y
 
         hinst = kernel32.GetModuleHandleW(None)
-        self._wndproc_ref = WNDPROC(self._wndproc)
-        wc = WNDCLASSEXW()
-        wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
-        wc.style = CS_HREDRAW | CS_VREDRAW
-        wc.lpfnWndProc = self._wndproc_ref
-        wc.hInstance = hinst
-        wc.hCursor = user32.LoadCursorW(None, IDC_ARROW)
-        wc.hbrBackground = None
-        wc.lpszClassName = self._class_name
+        if self._class_hinstance is None:
+            callback = WNDPROC(self._wndproc)
+            wc = WNDCLASSEXW()
+            wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
+            wc.style = CS_HREDRAW | CS_VREDRAW
+            wc.lpfnWndProc = callback
+            wc.hInstance = hinst
+            wc.hCursor = user32.LoadCursorW(None, IDC_ARROW)
+            wc.lpszClassName = self._class_name
 
-        if not self._class_atom:
-            atom = user32.RegisterClassExW(ctypes.byref(wc))
-            if not atom:
-                err = kernel32.GetLastError()
-                if err != 1410:  # ERROR_CLASS_ALREADY_EXISTS
-                    raise OSError(f"RegisterClassExW 失败：{err}")
-            RingDock._class_atom = atom or 1
+            if not user32.RegisterClassExW(ctypes.byref(wc)):
+                raise OSError(f"RegisterClassExW 失败：{kernel32.GetLastError()}")
+            self._class_hinstance = hinst
+            self._registered_callbacks[self._class_name] = callback
 
         hwnd = user32.CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
@@ -870,34 +928,25 @@ class RingDock:
         )
         if not hwnd:
             raise OSError(f"CreateWindowExW 失败：{kernel32.GetLastError()}")
+        # 圆环没有文本输入。首次激活若初始化输入法，会在窗口消息循环里阻塞动画。
+        # 只解除这个窗口的关联，保留键盘焦点用于 Esc 和失焦关闭。
+        if not imm32.ImmAssociateContextEx(hwnd, None, 0):
+            log("解除圆环窗口的输入法关联失败")
         self.hwnd = hwnd
         log(f"窗口已建 {self._w}x{self._h} @({x},{y}) scale={self._scale:.2f} 圆心目标=({x + self._w // 2},{y + self._h // 2})")
 
-        # 命中区域只管鼠标，和绘制无关
-        ok_rgn = apply_hit_region(hwnd, self._w, self._h, self._count, self._scale)
-        log(f"命中区域 {'ok' if ok_rgn else '失败'}")
-
-        # 关键顺序：先在内存里画好动画第 0 帧并提交，再显示。
-        # 这样屏幕上出现的第一帧就是完整的一环，没有矩形、没有空环。
+        self._ensure_hit_region()
+        # 隐藏时把完整画面画一遍，预热字体、图标和原生位图提交链路。
         self._hover_t = [0.0] * self._count
-        # visible=False 只用于跑离屏链路，不显示窗口就别空转动画
-        self._phase = "bloom" if (self.bloom_ms > 0 and self.visible) else "idle"
-        self._t0 = self._last_tick = time.perf_counter()
-        self._next_frame_at = self._t0 + FRAME_MS / 1000.0
-        self._frames = []
-        log("开始绘制首帧")
+        self._phase = "idle"
+        self._use_cached_palette()
         self._render()
-        log("首帧已提交")
+        log(f"隐藏圆环预热完成 {(time.perf_counter() - t_start) * 1000:.0f}ms")
 
-        if self.visible:
-            user32.ShowWindow(hwnd, SW_SHOWNORMAL)
-            self._shown = True
-
-        if self._need_frame():
-            self._ensure_hires()
-        if self.visible:
-            self._focus_async()
-        log(f"唤出耗时 {(time.perf_counter() - t_start) * 1000:.0f}ms")
+    def _ensure_hit_region(self) -> None:
+        key = self._w, self._h, self._count, self._scale
+        if key != self._hit_region and apply_hit_region(self.hwnd, *key):
+            self._hit_region = key
 
     def _target_rect(self):
         """按**当前**鼠标位置和所在屏 DPI 算出窗口该在哪、多大。
@@ -954,16 +1003,57 @@ class RingDock:
             self.collapse_ms = max(60, round(ms * COLLAPSE_RATIO))
             self.hover_ms = HOVER_MS
 
+    @staticmethod
+    def _nearby_rect(a, b) -> bool:
+        return a[2:] == b[2:] and abs(a[0] - b[0]) <= a[2] / 6 and abs(a[1] - b[1]) <= a[3] / 6
+
+    def _refresh_snapshots(self) -> None:
+        next_state = 0.0
+        while not self._destroyed.is_set():
+            if not self._shown:
+                generation = self._reveal_generation
+                now = time.perf_counter()
+                try:
+                    rect = self._target_rect()[:4]
+                    snapshot = self._palette_snapshot
+                    if not snapshot or not self._nearby_rect(rect, snapshot[0]) or now - snapshot[1] >= PALETTE_REFRESH_S:
+                        pixels = theme.sample_region_pixels(rect, max_samples=1024)
+                        if not self._shown and self._reveal_generation == generation:
+                            stats = theme.analyze_pixels(pixels, "ring")
+                            palette = theme.palette_from_stats(stats, "ring", theme.windows_apps_dark())
+                            colors = theme.ring_colors(palette, stats)
+                            if not self._shown and self._reveal_generation == generation:
+                                self._palette_snapshot = rect, now, palette, colors
+                except Exception as e:
+                    log(f"圆环预取配色失败：{type(e).__name__}: {e}")
+                if now >= next_state and not self._shown and self._reveal_generation == generation:
+                    next_state = now + STATE_REFRESH_S
+                    try:
+                        self._slot_snapshot = build_slots(self.port)
+                    except (AttributeError, TypeError, ValueError) as e:
+                        log(f"圆环预取条目失败：{type(e).__name__}: {e}")
+            self._snapshot_wake.wait(SNAPSHOT_POLL_S)
+            self._snapshot_wake.clear()
+
+    def _use_cached_palette(self) -> None:
+        snapshot = self._palette_snapshot
+        rect = self._x, self._y, self._w, self._h
+        if snapshot and self._nearby_rect(rect, snapshot[0]) and time.perf_counter() - snapshot[1] <= PALETTE_REFRESH_S + 1:
+            _, _, palette, colors = snapshot
+        else:
+            palette, colors = None, None
+        if colors != self._ring_colors:
+            self._brushes.clear()
+            self._pens.clear()
+        self._palette, self._ring_colors = palette, colors
+        self._fill_alpha = float(colors.get("fill_alpha", 0.9)) if colors else 1.0
+
     def _place(self) -> None:
         """把窗口挪到当前鼠标位置，尺寸和 DPI 跟着变。"""
         x, y, w, h, scale = self._target_rect()
-        if (w, h) != (self._w, self._h) or scale != self._scale:
-            self._scale = scale
-            self._w, self._h = w, h
-        user32.SetWindowPos(
-            self.hwnd, 0, x, y, self._w, self._h,
-            SWP_NOZORDER | SWP_NOACTIVATE,
-        )
+        if (x, y, w, h, scale) != (self._x, self._y, self._w, self._h, self._scale):
+            self._x, self._y, self._w, self._h, self._scale = x, y, w, h, scale
+            user32.SetWindowPos(self.hwnd, 0, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE)
 
     def _dpi_scale(self, mon) -> float:
         try:
@@ -1008,11 +1098,10 @@ class RingDock:
             now = time.perf_counter()
             if self._need_frame():
                 if now >= self._next_frame_at:
-                    # 目标时刻按**本帧起点**累加，不是"渲染完再等 FRAME_MS"。
-                    # 后者会把渲染耗时叠加到帧间隔上：7.6ms 渲染 + 15ms 等待
-                    # = 23ms/帧，实际只有 43fps。累加后等待会自动扣掉渲染时间。
+                    period = FRAME_MS / 1000.0
+                    due = self._next_frame_at or now
+                    self._next_frame_at = due + (int(max(0.0, now - due) / period) + 1) * period
                     self._on_tick()
-                    self._next_frame_at = now + FRAME_MS / 1000.0
                     continue
                 wait = max(1, int((self._next_frame_at - now) * 1000))
             else:
@@ -1024,10 +1113,8 @@ class RingDock:
     def _wndproc(self, hwnd, msg, wparam, lparam):
         try:
             if (msg == WM_TIMER and wparam == TIMER_ID) or msg == WM_ZD_FRAME:
-                # 外部线程唤醒：立刻重绘一帧（比如服务启动完状态变了）。
-                # 正常帧由 _loop 按时间自驱动，WM_TIMER 只为兼容旧调用点。
-                self._on_tick()
-                self._next_frame_at = time.perf_counter() + FRAME_MS / 1000.0
+                if self._shown and not self._need_frame():
+                    self._render()
                 return 0
             if msg == WM_MOUSEMOVE:
                 self._on_move(lparam)
@@ -1052,7 +1139,15 @@ class RingDock:
                     self._hide_now()
                 return 0
             if msg == WM_ZD_SHOW:
-                self._resume()
+                if self._closing:
+                    if self._after is None:
+                        self._reverse_close()
+                    else:
+                        self._pending_resume = True
+                elif not self._shown:
+                    self._resume()
+                else:
+                    self._focus_async()
                 return 0
             if msg == WM_ZD_DESTROY:
                 user32.DestroyWindow(hwnd)
@@ -1088,6 +1183,7 @@ class RingDock:
         idx = self._hit(lparam)
         if idx == self._hover:
             return
+        was_animating = self._need_frame()
         self._hover = idx
         if self.motion == "off" or self.hover_ms <= 0:
             # 关掉动效时别留半截渐变，直接落到终态
@@ -1097,7 +1193,9 @@ class RingDock:
         # 只改目标，渐变由 _on_tick 推进。WM_MOUSEMOVE 的频率远高于帧率，
         # 在这儿直接 _render 会把每一次鼠标位移都变成一次全帧提交。
         self._ensure_hires()
-        self._next_frame_at = 0.0
+        if not was_animating:
+            self._last_tick = time.perf_counter()
+            self._next_frame_at = self._last_tick + FRAME_MS / 1000.0
 
     def _on_click(self, lparam):
         idx = self._hit(lparam)
@@ -1179,9 +1277,11 @@ class RingDock:
         所以先 ShowWindow + 启动定时器，抢焦点另开线程慢慢来。
         """
 
+        generation = self._reveal_generation
+
         def work():
             hwnd = self.hwnd
-            if not hwnd:
+            if not hwnd or not self._shown or generation != self._reveal_generation:
                 return
             try:
                 user32.SetForegroundWindow(hwnd)
@@ -1199,7 +1299,7 @@ class RingDock:
         """
         if not self._shown:
             return False
-        if self._phase in ("bloom", "collapse"):
+        if self._phase != "idle":
             return True
         if self.motion == "off" or self.hover_ms <= 0:
             return False
@@ -1217,8 +1317,7 @@ class RingDock:
         if self._hi_res:
             return
         try:
-            winmm.timeBeginPeriod(1)
-            self._hi_res = True
+            self._hi_res = winmm.timeBeginPeriod(1) == 0
         except Exception:
             self._hi_res = False
 
@@ -1238,21 +1337,39 @@ class RingDock:
         if self.motion == "off" or self.collapse_ms <= 0:
             self._hide_now()
             return
-        self._phase = "collapse"
+        self._start_transition("collapse", self.collapse_ms)
+
+    def _start_transition(self, phase: str, duration: int) -> None:
+        self._transition_from = (
+            tuple(self._progress(i) for i in range(self._count)),
+            self._global_alpha(),
+        )
+        self._transition_ms = duration
+        self._phase = phase
+        self._frame_elapsed_ms = 0.0
         self._t0 = self._last_tick = time.perf_counter()
-        self._next_frame_at = self._t0
+        self._next_frame_at = self._t0 + FRAME_MS / 1000.0
         self._ensure_hires()
+
+    def _reverse_close(self) -> None:
+        remaining = 1.0 - self._global_alpha()
+        self._start_transition("expand", max(60, round(self.bloom_ms * remaining)))
+        self._closing = False
+        self._ready = False
+        log(f"退场原地反向 {(time.perf_counter() - self._request_time) * 1000:.0f}ms")
+        self._focus_async()
 
     def _hide_now(self) -> None:
         """收工：隐藏窗口但**不销毁**，绘制表面和 GDI+ 都留着给下次用。"""
         self._release_hires()
         self._phase = "idle"
-        self._shown = False
         self._closing = False
         self._ready = False
         self._hover = -1
         self._hover_t = [0.0] * max(1, self._count)
         user32.ShowWindow(self.hwnd, SW_HIDE)
+        self._shown = False
+        self._snapshot_wake.set()
         after = getattr(self, "_after", None)
         self._after = None
         if after:
@@ -1260,50 +1377,43 @@ class RingDock:
                 after()
             except Exception as e:
                 log(f"关闭后回调失败：{e}")
+        if self._pending_resume and self.hwnd:
+            self._pending_resume = False
+            user32.PostMessageW(self.hwnd, WM_ZD_SHOW, 0, 0)
 
     def _resume(self) -> None:
-        """窗口复用的唤出：重拉数据、重算区域、重播 bloom，然后显示。
-
-        顺序仍然是"先画后显"，所以不会有一帧矩形或空环。
-        """
-        t0 = time.perf_counter()
+        """用后台准备好的数据和颜色绘制第一个可见帧。"""
         try:
-            # 窗口是常驻复用的，必须先挪到鼠标当前位置 —— 不挪就停在第一次
-            # 唤出的地方了。尺寸也跟着鼠标所在屏的 DPI 走。
+            self._reveal_generation += 1
             self._place()
-            t_place = time.perf_counter()
-
+            self._use_cached_palette()
             self._load_anim()
-            self._slots = build_slots(self.port)
+            self._slots = self._slot_snapshot or self._slots
             self._count = len(self._slots)
-            t_fetch = time.perf_counter()
             self._hover = -1
             self._hover_t = [0.0] * self._count
             self._err.clear()
-            self._busy.clear()
             self._closing = False
-            self._ready = False
             self._phase = "bloom" if self.bloom_ms > 0 else "idle"
+            self._ready = self._phase == "idle"
             self._frames = []
-            self._t0 = self._last_tick = time.perf_counter()
-            self._next_frame_at = self._t0 + FRAME_MS / 1000.0
-
-            apply_hit_region(self.hwnd, self._w, self._h, self._count, self._scale)
-            t_region = time.perf_counter()
+            self._frame_intervals = []
+            self._frame_elapsed_ms = FIRST_FRAME_MS
+            self._ensure_hit_region()
             self._render()
-            t_render = time.perf_counter()
-
-            user32.ShowWindow(self.hwnd, SW_SHOWNORMAL)
+            user32.ShowWindow(self.hwnd, SW_SHOWNOACTIVATE)
             self._shown = True
+            # 首张可见图提交后再起钟，资源初始化和 ShowWindow 不消耗动画时长。
+            shown_at = time.perf_counter()
+            self._first_frame_ms = (shown_at - self._request_time) * 1000
+            self._last_tick = shown_at
+            self._t0 = shown_at - self._frame_elapsed_ms / 1000.0
+            self._next_frame_at = shown_at + FRAME_MS / 1000.0
             if self._need_frame():
                 self._ensure_hires()
             self._focus_async()
-            log(
-                f"复用唤出 {(time.perf_counter() - t0) * 1000:.0f}ms "
-                f"(定位 {(t_place - t0) * 1000:.0f} / 拉数据 {(t_fetch - t_place) * 1000:.0f} "
-                f"/ 区域 {(t_region - t_fetch) * 1000:.0f} / 绘制 {(t_render - t_region) * 1000:.0f} "
-                f"/ 显示 {(time.perf_counter() - t_render) * 1000:.0f})"
-            )
+            palette_mode = self._palette['mode'] if self._palette else '安全配色'
+            log(f"唤出请求到可见首帧 {self._first_frame_ms:.0f}ms（{palette_mode}）")
         except Exception as e:
             import traceback
 
@@ -1313,9 +1423,13 @@ class RingDock:
     def _on_tick(self) -> None:
         t_frame = time.perf_counter()
         now = t_frame
-        dt = max(0.0, min(0.1, now - self._last_tick))
+        interval = max(0.0, now - self._last_tick)
+        dt = min(0.1, interval)
         self._last_tick = now
         elapsed_ms = (now - self._t0) * 1000
+        self._frame_elapsed_ms = elapsed_ms
+        if self._phase == "bloom":
+            self._frame_intervals.append(interval * 1000.0)
 
         # 1) hover 渐变按真实帧间隔推进。掉帧时步子变大，总时长不变，
         #    不会变成"帧数少了动画也变慢"。
@@ -1329,8 +1443,10 @@ class RingDock:
                     self._hover_t[i] = max(target, cur - step)
 
         # 2) 入场 / 收起状态推进
-        if self._phase == "bloom":
+        if self._phase in ("bloom", "expand"):
             total = self.bloom_ms + self.stagger_ms * max(0, self._count - 1)
+            if self._phase == "expand":
+                total = self._transition_ms
             if elapsed_ms >= total:
                 self._phase = "idle"
                 if not self._ready:
@@ -1338,14 +1454,16 @@ class RingDock:
                     if self._frames:
                         avg = sum(self._frames) / len(self._frames)
                         worst = max(self._frames)
+                        intervals = sorted(self._frame_intervals)
+                        p95 = intervals[math.ceil(len(intervals) * 0.95) - 1] if intervals else 0.0
                         log(
                             f"入场完成，开始监控失焦；{len(self._frames)} 帧 "
-                            f"平均 {avg * 1000:.1f}ms 最慢 {worst * 1000:.1f}ms"
+                            f"绘制平均 {avg * 1000:.1f}ms 最慢 {worst * 1000:.1f}ms / 帧间隔 P95 {p95:.1f}ms"
                         )
                     else:
                         log("入场完成，开始监控失焦")
         elif self._phase == "collapse":
-            if elapsed_ms >= self.collapse_ms:
+            if elapsed_ms >= self._transition_ms:
                 self._hide_now()
                 return
 
@@ -1369,7 +1487,7 @@ class RingDock:
         """
         if self._phase == "idle":
             return 1.0
-        elapsed = (time.perf_counter() - self._t0) * 1000
+        elapsed = self._frame_elapsed_ms
         if self._phase == "bloom":
             if self.bloom_ms <= 0:
                 return 1.0
@@ -1377,20 +1495,25 @@ class RingDock:
             if local <= 0:
                 return 0.0
             return 0.25 + 0.75 * ease_out_back(min(1.0, local))
-        # collapse：入场曲线的严格镜像，先轻微蓄力再收走
-        if self.collapse_ms <= 0:
-            return 0.3
-        local = min(1.0, elapsed / self.collapse_ms)
-        return 1.0 - 0.7 * ease_in_back(local)
+        scales, _ = self._transition_from
+        local = min(1.0, elapsed / self._transition_ms)
+        start = scales[idx]
+        if self._phase == "expand":
+            return start + (1.0 - start) * (1.0 - (1.0 - local) ** 3)
+        return start * (1.0 - 0.7 * ease_in_back(local))
 
     def _global_alpha(self) -> float:
         """整帧透明度。bloom 前 1/3 时长淡入，collapse 全程淡出。"""
         if self._phase == "idle":
             return 1.0
-        elapsed = (time.perf_counter() - self._t0) * 1000
+        elapsed = self._frame_elapsed_ms
         if self._phase == "bloom":
             return min(1.0, elapsed / max(1.0, self.bloom_ms * 0.35))
-        return max(0.0, 1.0 - elapsed / max(1.0, self.collapse_ms))
+        _, alpha = self._transition_from
+        local = min(1.0, elapsed / self._transition_ms)
+        if self._phase == "expand":
+            return alpha + (1.0 - alpha) * (1.0 - (1.0 - local) ** 3)
+        return alpha * (1.0 - local)
 
     # ---- 缓存 ----
 
@@ -1412,6 +1535,15 @@ class RingDock:
         if b is None:
             b = _load_gdip()["SolidBrush"](_color(hexcolor))
             self._brushes[hexcolor] = b
+        return b
+
+    def _brush_alpha(self, hexcolor: str, alpha: float):
+        """Semi-transparent sector fill; foreground stays fully opaque."""
+        key = (hexcolor, round(float(alpha), 3))
+        b = self._brushes.get(key)
+        if b is None:
+            b = _load_gdip()["SolidBrush"](_argb(hexcolor, alpha))
+            self._brushes[key] = b
         return b
 
     def _pen(self, hexcolor: str, width: float = 1.4):
@@ -1450,27 +1582,43 @@ class RingDock:
 
     def _sector_color(self, slot: Slot, t: float) -> str:
         """t 是这一块 hover 渐变的进度 0..1，不是布尔。"""
+        colors = self._ring_colors or {}
         if slot.is_home:
-            base, hot = SECTOR_HOME, SECTOR_HOME_HOVER
+            base = colors.get("sector_home", SECTOR_HOME)
+            hot = colors.get("sector_home_hover", SECTOR_HOME_HOVER)
         elif slot.status in ("crashed", "failed") or slot.id in self._err:
-            base, hot = SECTOR_ERR, SECTOR_ERR_HOVER
+            base = colors.get("sector_err", SECTOR_ERR)
+            hot = colors.get("sector_err_hover", SECTOR_ERR_HOVER)
         elif slot.status in ("starting", "stopping") or slot.id in self._busy:
-            base, hot = SECTOR_BUSY, SECTOR_BUSY_HOVER
+            base = colors.get("sector_busy", SECTOR_BUSY)
+            hot = colors.get("sector_busy_hover", SECTOR_BUSY_HOVER)
         elif slot.status == "running":
-            base, hot = SECTOR_RUNNING, SECTOR_RUNNING_HOVER
+            base = colors.get("sector_running", SECTOR_RUNNING)
+            hot = colors.get("sector_running_hover", SECTOR_RUNNING_HOVER)
         else:
-            base, hot = SECTOR, SECTOR_HOVER
+            base = colors.get("sector", SECTOR)
+            hot = colors.get("sector_hover", SECTOR_HOVER)
         return _mix_hex(base, hot, t)
 
     def _fg_color(self, slot: Slot, t: float, icon: bool) -> str:
+        colors = self._ring_colors or {}
         if slot.is_home:
-            base = hot = ICO_HOME if icon else TEXT_HOME
+            key = "ico_home" if icon else "text_home"
+            base = hot = colors.get(key, ICO_HOME if icon else TEXT_HOME)
         elif slot.status in ("crashed", "failed") or slot.id in self._err:
-            base = hot = TEXT_ERR
+            base = hot = colors.get("text_err", TEXT_ERR)
         elif slot.status == "running":
-            base = hot = ICO_HOVER if icon else TEXT_RUNNING
+            base = hot = colors.get(
+                "ico_hover" if icon else "text_running",
+                ICO_HOVER if icon else TEXT_RUNNING,
+            )
         else:
-            base, hot = (ICO, ICO_HOVER) if icon else (TEXT, TEXT_HOVER)
+            if icon:
+                base = colors.get("ico", ICO)
+                hot = colors.get("ico_hover", ICO_HOVER)
+            else:
+                base = colors.get("text", TEXT)
+                hot = colors.get("text_hover", TEXT_HOVER)
         return _mix_hex(base, hot, t)
 
     def _ensure_surface(self):
@@ -1480,16 +1628,6 @@ class RingDock:
         if self._dib_size == size and self._bitmap is not None:
             return
         self._free_surface()
-
-        self._bitmap = d["Bitmap"](self._w, self._h, d["PixelFormat"].Format32bppArgb)
-        self._graphics = d["Graphics"].FromImage(self._bitmap)
-        self._graphics.SmoothingMode = d["SmoothingMode"].AntiAlias
-        try:
-            from System.Drawing.Text import TextRenderingHint
-
-            self._graphics.TextRenderingHint = TextRenderingHint.AntiAlias
-        except Exception:
-            pass
 
         hdc_screen = user32.GetDC(0)
         self._memdc = gdi32.CreateCompatibleDC(hdc_screen)
@@ -1509,17 +1647,24 @@ class RingDock:
         if not self._dib:
             raise OSError("CreateDIBSection 失败")
         self._dib_bits = bits
+        # GDI+ 直接画到 Win32 要提交的预乘 BGRA 内存。每帧无需重新锁位图、
+        # 用 NumPy 做通道运算或从另一个 Bitmap 拷贝整帧。
+        self._bitmap = d["Bitmap"](
+            self._w, self._h, self._w * 4, d["PixelFormat"].Format32bppPArgb, d["IntPtr"](bits.value)
+        )
+        self._graphics = d["Graphics"].FromImage(self._bitmap)
+        self._graphics.SmoothingMode = d["SmoothingMode"].AntiAlias
+        try:
+            from System.Drawing.Text import TextRenderingHint
+
+            self._graphics.TextRenderingHint = TextRenderingHint.AntiAlias
+        except Exception:
+            pass
         self._dib_size = size
         log(f"绘制表面已建 {self._w}x{self._h}")
 
     def _free_surface(self):
         try:
-            if self._dib:
-                gdi32.DeleteObject(self._dib)
-                self._dib = 0
-            if self._memdc:
-                gdi32.DeleteDC(self._memdc)
-                self._memdc = 0
             if self._graphics is not None:
                 self._graphics.Dispose()
                 self._graphics = None
@@ -1528,6 +1673,12 @@ class RingDock:
                 self._bitmap = None
         except Exception:
             pass
+        if self._dib:
+            gdi32.DeleteObject(self._dib)
+            self._dib = 0
+        if self._memdc:
+            gdi32.DeleteDC(self._memdc)
+            self._memdc = 0
         self._dib_bits = None
         self._dib_size = (0, 0)
 
@@ -1556,7 +1707,9 @@ class RingDock:
     def _draw_slot(self, g, slot, idx, s, ht) -> None:
         step = 360.0 / max(1, self._count)
         mid = idx * step
-        brush = self._brush(self._sector_color(slot, ht))
+        # Sector tint is slightly translucent; text/icon brushes below remain
+        # opaque so contrast was evaluated against the composited surface.
+        brush = self._brush_alpha(self._sector_color(slot, ht), self._fill_alpha)
         path = self._sector_path(idx)
 
         state = g.Save()
@@ -1565,6 +1718,9 @@ class RingDock:
             g.ScaleTransform(s, s)
             g.TranslateTransform(-CX, -CY)
             g.FillPath(brush, path)
+            outline = (self._ring_colors or {}).get("outline")
+            if outline:
+                g.DrawPath(self._pen(outline, 0.8), path)
 
             pos = (
                 CX + CONTENT_R * math.sin(math.radians(mid)),
@@ -1694,7 +1850,11 @@ class RingDock:
     def _draw_label(self, g, slot, ht) -> None:
         d = _load_gdip()
         text = self._label_text(slot)
-        hexcolor = TEXT_ERR if slot.id in self._err else self._fg_color(slot, ht, icon=False)
+        hexcolor = (
+            (self._ring_colors or {}).get("text_err", TEXT_ERR)
+            if slot.id in self._err
+            else self._fg_color(slot, ht, icon=False)
+        )
         max_px = self._label_width()
         g.DrawString(
             text,
@@ -1716,49 +1876,12 @@ class RingDock:
         return RingDock._font_obj
 
     def _commit(self, alpha: float = 1.0) -> None:
-        """把 GDI+ 位图做成预乘 ARGB，交给 UpdateLayeredWindow。
-
-        alpha 走 SourceConstantAlpha，由 DWM 在合成时统一乘上去 —— 比每帧
-        重新计算带 alpha 的颜色便宜得多，也让 brush/pen 缓存能一直有效。
-        """
-        import numpy as np
-
+        """提交 GDI+ 写好的预乘位图，合成器统一处理整帧透明度。"""
         hwnd = self.hwnd
         if not hwnd:
             return
         w, h = self._w, self._h
-        from System.Drawing import Rectangle
-
-        # ReadWrite + 直接映射 LockBits 的内存做原地预乘：省掉 string_at 的
-        # 640KB 复制和 out.copy() 的 640KB 分配。每帧一次，省下来很实在。
-        data = self._bitmap.LockBits(
-            Rectangle(0, 0, w, h),
-            _load_gdip()["ImageLockMode"].ReadWrite,
-            _load_gdip()["PixelFormat"].Format32bppArgb,
-        )
-        try:
-            stride = abs(data.Stride)
-            addr = data.Scan0.ToInt64()
-            buf = (ctypes.c_ubyte * (stride * h)).from_address(addr)
-            arr = np.ctypeslib.as_array(buf).reshape(h, stride // 4, 4)[:, :w, :]
-
-            # UpdateLayeredWindow 要的是预乘 alpha：c' = c * a / 255
-            rgb = arr[:, :, :3]
-            a = arr[:, :, 3:4].astype(np.uint16)
-            rgb[:] = (rgb.astype(np.uint16) * a // 255).astype(np.uint8)
-
-            if stride == w * 4:
-                ctypes.memmove(self._dib_bits.value, addr, w * h * 4)
-            else:
-                for row in range(h):
-                    ctypes.memmove(
-                        self._dib_bits.value + row * w * 4,
-                        addr + row * stride,
-                        w * 4,
-                    )
-        finally:
-            self._bitmap.UnlockBits(data)
-
+        self._graphics.Flush(_load_gdip()["FlushIntention"].Sync)
         old = gdi32.SelectObject(self._memdc, self._dib)
         try:
             hdc_screen = user32.GetDC(0)
@@ -1792,6 +1915,16 @@ class RingDock:
             gdi32.SelectObject(self._memdc, old)
 
     def _release(self) -> None:
+        # Release the HWND on its owner thread before releasing the class callback.
+        if self.hwnd and user32.IsWindow(self.hwnd):
+            if not user32.DestroyWindow(self.hwnd):
+                log(f"销毁圆环窗口失败：{kernel32.GetLastError()}")
+        if self._class_hinstance is not None:
+            if user32.UnregisterClassW(self._class_name, self._class_hinstance):
+                self._registered_callbacks.pop(self._class_name, None)
+                self._class_hinstance = None
+            else:
+                log(f"注销圆环窗口类失败：{kernel32.GetLastError()}")
         # 兜底：窗口线程异常退出时也要把 timeBeginPeriod 还回去，
         # 否则 1ms 精度会残留到整个进程结束，影响系统功耗。
         self._release_hires()

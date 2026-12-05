@@ -28,6 +28,20 @@ English | [简体中文](README.md)
 
 ## Getting started
 
+### Windows installer
+
+Run `Zen-Dock-Setup.exe` and open Zen-Dock from the Start menu. Setup runs per user, includes the Node.js and Python runtimes Zen-Dock uses, and runs Microsoft's WebView2 bootstrapper if the runtime is missing.
+
+Configuration, state, logs, and WebView2 data live under `%LOCALAPPDATA%\Zen-Dock`. Upgrading and uninstalling preserve that directory. To migrate from a source checkout, exit the old desktop app, open **Zen-Dock CLI** from the Start menu, and run this before opening the new desktop app:
+
+```powershell
+zd import-config "D:\old-checkout\hub.config.json"
+```
+
+Import keeps the original file and preserves the locations of relative working directories, scripts, and sites. If the destination already has a configuration, move it to a backup location before retrying. Managed services and scripts still use the runtimes required by their own commands.
+
+Build on Windows x64 with Python 3.13 and Inno Setup 6. Install the dependencies in `packaging/requirements-build.txt` and run `python packaging/build.py` to produce `dist\Zen-Dock-Setup.exe`. Windows CI builds the installer and tests in-place upgrades.
+
 ### In the browser
 
 ```bash
@@ -143,6 +157,8 @@ The captured address goes into `runtime.url`; "Open" and `zd open` prefer it. St
 
 Everything lives in `hub.config.json`. Edit it by hand (hot reload) or use "+ Add" in the page.
 
+The panel and offline CLI share a write lock. If a process was forcibly terminated during a save, verify that no Zen-Dock process is writing the configuration, then remove the leftover empty `hub.config.json.lock` directory and retry.
+
 On first run it's copied from `hub.config.example.json`. **`hub.config.json` is gitignored** — it holds absolute paths and is personal. Paths starting with `./` in the template resolve against the project root, so the example works on any machine.
 
 Dock-related settings:
@@ -202,7 +218,7 @@ Exit codes: `0` ok, `1` error, `2` hub not running. `--no-color` or `NO_COLOR` d
 
 **Opening the page on a repeated start.** Starting a service that is already running (or adopting it via dedupe) never spawns a second instance; if it has a web page, the hub opens it: the real URL captured from output (`urlFrom`) wins, then the configured `url`, then `http://127.0.0.1:<port>/` when a port is set. If none of those exist it skips and says so in the CLI and the item log. Turn it off with the `autoOpenOnDuplicate` setting (on by default) via `zd settings autoOpenOnDuplicate=false` or the settings pane.
 
-**Adoption.** Restart the hub and running services survive: a pid recorded in `hub.state.json` that's still alive gets adopted; otherwise the port is looked up via `netstat -ano` and the process is marked `external: true`.
+**Adoption.** On restart, the hub checks the command line of a process found by recorded PID or listening port against the service configuration. Newer state records also carry creation or start times to detect reused PIDs. Adopted processes are marked `external: true`, and their creation time is verified again before stopping them. Port readiness checks have a deadline.
 
 **Encoding.** Child output is split on `\n` at the byte level and then decoded, falling back from strict UTF-8 to GBK — so GBK `.bat` files and Chinese output from PowerShell 5.1 both come through intact. Python gets `PYTHONUTF8=1` and `-u` for real-time output.
 
@@ -272,20 +288,18 @@ docs/images/                 README screenshots
 
 ```bash
 npm test            # syntax + logs + fingerprint matching; no hub, no .venv
-npm run test:all    # adds the end-to-end checks that need a running hub
+npm run test:all    # adds isolated end-to-end checks
 ```
 
-`npm test` is what CI runs. Four groups: `node --check` over 18 JS files,
-`py_compile` over 4 Python files (skipped without a `.venv`), `logs.mjs`
-(34 cases), and `dedupe.mjs` (9 cases).
+`npm test` is what CI runs. It checks JavaScript syntax, Python syntax when a `.venv` is available, log handling, process fingerprints, and repeated-start URL selection. The full suite uses temporary directories and a random loopback port, so it can run alongside your own hub.
 
 Running one on its own:
 
 ```bash
-node test-scripts/smoke.mjs          # three shells, smoke (start hub first)
+node test-scripts/smoke.mjs          # isolated hub, concurrent writes and three shells (Windows)
 node test-scripts/dedupe.mjs         # command-line fingerprint matching, 9 cases
-node test-scripts/dedupe-e2e.mjs     # real processes, adoption, 7 cases
-node test-scripts/logs.mjs           # disk write / rotation / clear / bad ids, 34 cases
+node test-scripts/dedupe-e2e.mjs     # real processes, adoption, concurrent starts and restart
+node test-scripts/logs.mjs           # disk write, rotation, clear, and failure recovery
 
 .venv/Scripts/python.exe test-scripts/probe_ring_draw.py         # bitmap alpha
 .venv/Scripts/python.exe test-scripts/probe_ring_window.py       # Win32 plumbing

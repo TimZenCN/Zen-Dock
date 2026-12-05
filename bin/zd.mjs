@@ -137,6 +137,12 @@ const COMMANDS = {
       '跑 node index.mjs --no-open，Ctrl+C 退出。\n' +
       '要托盘和拓展坞，请双击 zen-dock-window.bat（那是桌面外壳，不是这个）。',
   },
+  'import-config': {
+    group: '系统',
+    summary: '导入旧版配置，保留原路径含义',
+    usage: 'zd import-config <旧版的 hub.config.json>',
+    detail: '首次启动前使用。目标已有配置时会拒绝覆盖。',
+  },
   'stop-all': {
     group: '系统',
     summary: '停掉所有正在运行的服务和脚本',
@@ -387,6 +393,8 @@ async function main() {
       return cmd.cmdSettings(ctx, rest, flags);
     case 'up':
       return cmd.cmdUp(ctx);
+    case 'import-config':
+      return cmd.cmdImportConfig(ctx, rest);
     case 'stop-all':
       return cmd.cmdStopAll(ctx);
     default:

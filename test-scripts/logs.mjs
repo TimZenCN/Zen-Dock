@@ -3,7 +3,7 @@
 //
 // 只测落盘这一层，不启动 hub、不起进程。
 
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { LogStore } from '../lib/logs.js';
@@ -191,6 +191,136 @@ try {
     ok('stdout 落盘', text.includes('[out] stdout-line'), text.slice(0, 200));
     ok('stderr 落盘', text.includes('[err] stderr-line'));
     ok('两行都在', text.trimEnd().split('\n').length === 2, `实际 ${text.trimEnd().split('\n').length} 行`);
+  }
+// ---- 11. 轮转失败不能把上限清零 ----
+  console.log('\n[11] 轮转失败不清零上限，恢复后继续');
+  {
+    const d = path.join(dir, 'rot-fail');
+    mkdirSync(d, { recursive: true });
+    const logs = new LogStore({ maxLines: 20, dir: d, maxBytes: 400 });
+    const events = [];
+    logs.on('file-error', (e) => events.push(e));
+
+    // 把 .1 占成非空目录，rmSync / renameSync 都会失败
+    mkdirSync(path.join(d, 'r.log.1'), { recursive: true });
+    writeFileSync(path.join(d, 'r.log.1', 'hold'), 'x');
+
+    const main = path.join(d, 'r.log');
+    for (let i = 0; i < 20; i++) logs.append('r', 'out', `r-${String(i).padStart(2, '0')} ${'x'.repeat(30)}`);
+    logs.close();
+    const firstSize = statSync(main).size;
+    ok('轮转失败时当前文件仍不超过上限', firstSize <= 400, `${firstSize} bytes`);
+    ok('轮转失败会上报 file-error', events.some((e) => e.id === 'r' && e.why), JSON.stringify(events));
+
+    const errorCount = events.filter((e) => e.why).length;
+    for (let i = 20; i < 24; i++) logs.append('r', 'out', `r-${String(i).padStart(2, '0')} ${'x'.repeat(30)}`);
+    logs.close();
+    const secondSize = statSync(main).size;
+    ok('退避重试期间也不会写超上限', secondSize <= 400, `${secondSize} bytes`);
+    eq('同一故障只上报一次', events.filter((e) => e.why).length, errorCount);
+
+    // 解除占用，close() 立刻重试
+    rmSync(path.join(d, 'r.log.1'), { recursive: true, force: true });
+    logs.close();
+    ok('恢复后轮转文件出现', existsSync(`${main}.1`));
+    ok('恢复后最新一行写入', read(main).includes('r-23'));
+    ok('恢复事件带 why=null', events.some((e) => e.id === 'r' && e.why === null));
+  }
+
+  // ---- 12. 写失败不会永久静默 ----
+  console.log('\n[12] 落盘失败可恢复，不永久失效');
+  {
+    const d = path.join(dir, 'write-fail');
+    writeFileSync(d, 'not-a-directory');
+    const logs = new LogStore({ maxLines: 10, dir: d, maxBytes: 400 });
+    const events = [];
+    logs.on('file-error', (e) => events.push(e));
+
+    logs.append('w', 'out', 'first');
+    logs.close();
+    ok('首次失败会上报', events.some((e) => e.id === 'w' && e.why), JSON.stringify(events));
+    const f = logs.files.get('w');
+    ok('失败数据留在待写队列里', f.pendingBytes > 0);
+
+    logs.append('w', 'out', 'second');
+    eq('失败后新日志仍然入队，不会被静默丢掉', f.pending.length, 2);
+
+    rmSync(d, { force: true });
+    mkdirSync(d, { recursive: true });
+    logs.close();
+    const text = read(path.join(d, 'w.log'));
+    ok('恢复后自动补写失败期间的数据', text.includes('first') && text.includes('second'), JSON.stringify(text));
+    ok('恢复事件带 why=null', events.some((e) => e.id === 'w' && e.why === null));
+  }
+
+  // ---- 13. 失败期间待写内存有界 ----
+  console.log('\n[13] 失败期间待写内存有界');
+  {
+    const d = path.join(dir, 'bounded');
+    writeFileSync(d, 'not-a-directory');
+    const logs = new LogStore({ maxLines: 5, dir: d, maxBytes: 400 });
+    logs.append('b', 'out', 'first');
+    logs.close();
+
+    for (let i = 0; i < 800; i++) {
+      logs.append('b', 'out', `${String(i).padStart(4, '0')} ${'z'.repeat(200)}`);
+    }
+    const f = logs.files.get('b');
+    ok('待写队列不超过上限', f.pendingBytes <= f.maxPendingBytes, `${f.pendingBytes} / ${f.maxPendingBytes}`);
+
+    const queued = Buffer.concat(f.pending, f.pendingBytes).toString('utf8');
+    ok('保留了最新的日志', queued.includes('0799'));
+    ok('最旧的日志已从队列丢弃', !queued.includes('0000 '));
+    if (f.timer) {
+      clearTimeout(f.timer);
+      f.timer = null;
+    }
+  }
+
+  // ---- 14. 失败后 clear 语义不变 ----
+  console.log('\n[14] 失败后 clear 仍清内存，恢复后继续写');
+  {
+    const d = path.join(dir, 'clear-fail');
+    writeFileSync(d, 'not-a-directory');
+    const logs = new LogStore({ maxLines: 20, dir: d, maxBytes: 400 });
+    const events = [];
+    logs.on('file-error', (e) => events.push(e));
+
+    logs.append('c', 'out', 'before');
+    logs.close();
+    logs.clear('c');
+    eq('clear 后内存已清', logs.lines('c').length, 0);
+    const f = logs.files.get('c');
+    eq('clear 后待写队列也清空', f.pendingBytes, 0);
+
+    rmSync(d, { force: true });
+    mkdirSync(d, { recursive: true });
+    logs.append('c', 'out', 'after');
+    logs.close();
+    const text = read(path.join(d, 'c.log'));
+    ok('恢复后只看到 clear 之后的内容', text.includes('after') && !text.includes('before'), JSON.stringify(text));
+    ok('clear 成功后也发出恢复事件', events.some((e) => e.id === 'c' && e.why === null));
+  }
+  // ---- 15. 退避到期后自动重试 ----
+  console.log('\n[15] 退避到期自动重试');
+  {
+    const d = path.join(dir, 'auto-retry');
+    writeFileSync(d, 'not-a-directory');
+    const logs = new LogStore({ maxLines: 10, dir: d, maxBytes: 400 });
+    const events = [];
+    logs.on('file-error', (e) => events.push(e));
+
+    logs.append('a', 'out', 'auto');
+    logs.close(); // 失败后进入退避
+
+    rmSync(d, { force: true });
+    mkdirSync(d, { recursive: true });
+    await new Promise((resolve) => setTimeout(resolve, 250));
+
+    const text = read(path.join(d, 'a.log'));
+    ok('无需 close 也会在退避后自动补写', text.includes('auto'), JSON.stringify(text));
+    ok('自动重试成功后发出恢复事件', events.some((e) => e.id === 'a' && e.why === null));
+    logs.close();
   }
 } finally {
   rmSync(dir, { recursive: true, force: true });

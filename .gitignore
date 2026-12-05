@@ -1,10 +1,15 @@
 # 运行时状态：pid 记录，本机专属
 hub.state.json
 hub.state.json.tmp
+hub.state.json.*.tmp
 
 # 本地配置：含本机绝对路径，不能进仓库。模板见 hub.config.example.json
 hub.config.json
+hub.config.json.bak-*
 hub.config.json.tmp
+hub.config.json.*.tmp
+hub.config.json.lock/
+.hub-stop-*
 
 # 静态页面：只保留 demo，其余是个人内容
 sites/*
@@ -13,6 +18,7 @@ sites/*
 # 桌面外壳的虚拟环境与运行产物
 .venv/
 .webview/
+/dist/
 shell/desktop.log
 shell/server.log
 shell/instance.json

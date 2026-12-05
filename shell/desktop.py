@@ -6,8 +6,8 @@
     .venv\\Scripts\\pythonw.exe shell\\desktop.py --hidden      # 静默进托盘（开机自启用）
 
 行为：
-1. 探测 127.0.0.1:<port>。已经在跑就直接连过去，不碰它。
-2. 没在跑就拉起 `node index.mjs --no-open`，等端口就绪。
+1. 核对本机 Zen-Dock hub 的身份，复用同一配置的实例。
+2. 端口空闲时拉起 `node index.mjs --no-open`，等待健康检查就绪。
 3. 开主窗口（--hidden 时进托盘，窗口和 WebView2 留到第一次真正需要再建）。
 4. 注册全局热键，按下时在鼠标附近弹出拓展坞。
 5. 窗口关掉之后，只清理自己拉起来的那个 node 进程。
@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import hashlib
+import http.client
 import json
 import os
 import shutil
@@ -29,20 +31,24 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
+import urllib.request
+from contextlib import contextmanager
 from ctypes import wintypes
 from pathlib import Path
 
+import theme
+from desktop_lifecycle import DesktopInstance, MainWindowStartup, WindowsInstancePlatform
 from hotkey import HotkeyListener
+from runtime_paths import ASSETS, CONFIG, DATA_ROOT, DEFAULT_DATA, FROZEN, ROOT, SHELL_DATA
+from windows_clr import load_clr
 
-ROOT = Path(__file__).resolve().parent.parent
-SHELL = ROOT / "shell"
-CONFIG = ROOT / "hub.config.json"
-ICON = SHELL / "icon.ico"
-ICON_PNG = SHELL / "icon.png"
-WEBVIEW_DATA = ROOT / ".webview"
-SERVER_LOG = SHELL / "server.log"
-DESKTOP_LOG = SHELL / "desktop.log"
-INSTANCE_FILE = SHELL / "instance.json"   # 单实例的唤醒口地址，随进程生灭
+ICON = ASSETS / "shell" / "icon.ico"
+ICON_PNG = ASSETS / "shell" / "icon.png"
+WEBVIEW_DATA = DATA_ROOT / ".webview"
+SERVER_LOG = SHELL_DATA / "server.log"
+DESKTOP_LOG = SHELL_DATA / "desktop.log"
+INSTANCE_FILE = SHELL_DATA / "instance.json"
 
 IS_WIN = os.name == "nt"
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if IS_WIN else 0
@@ -55,12 +61,6 @@ DOCK_TITLE = "Zen-Dock 快速启动"
 SW_RESTORE = 9
 SW_MINIMIZE = 6
 SW_HIDE = 0
-
-# 单实例互斥体。Local\ 只作用于当前登录会话，正是我们要的范围：
-# 同一台机器上不同用户各开一个互不干扰。
-MUTEX_NAME = "Local\\Zen-Dock-Shell"
-ERROR_ALREADY_EXISTS = 183
-STILL_ACTIVE = 259
 
 # 无边框窗口的缩放方向。值用的是系统的 HTxxx 命中码，现在只当方向白名单使
 # （真正算新矩形的是 App.resize_to，因为系统拖边循环在 WebView2 上收不到
@@ -75,7 +75,20 @@ HT_DIRS = {
 
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
+kernel32.SetDllDirectoryW.argtypes = [wintypes.LPCWSTR]
+kernel32.SetDllDirectoryW.restype = wintypes.BOOL
 gdi32 = ctypes.windll.gdi32
+
+# Explicit signatures: these handles are 64-bit pointers and silently
+# truncating one makes IsWindowVisible/GetWindowRect lie about visibility.
+user32.IsWindow.argtypes = [wintypes.HWND]
+user32.IsWindow.restype = wintypes.BOOL
+user32.IsWindowVisible.argtypes = [wintypes.HWND]
+user32.IsWindowVisible.restype = wintypes.BOOL
+user32.IsIconic.argtypes = [wintypes.HWND]
+user32.IsIconic.restype = wintypes.BOOL
+user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+user32.GetWindowRect.restype = wintypes.BOOL
 
 
 def setup_logging() -> None:
@@ -92,6 +105,7 @@ def setup_logging() -> None:
             return
         except Exception:
             pass
+    SHELL_DATA.mkdir(parents=True, exist_ok=True)
     f = open(DESKTOP_LOG, "a", encoding="utf-8", buffering=1)
     sys.stdout = f
     sys.stderr = f
@@ -118,42 +132,72 @@ def port_open(port: int, host: str = "127.0.0.1", timeout: float = 0.3) -> bool:
         return s.connect_ex((host, port)) == 0
 
 
-def wait_port(port: int, timeout: float) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if port_open(port):
-            return True
-        time.sleep(0.15)
-    return False
+def hub_health(port: int) -> dict | None:
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=0.5)
+    try:
+        connection.request("GET", "/health")
+        response = connection.getresponse()
+        if response.status != 200:
+            return None
+        health = json.loads(response.read(4096))
+        config_path = str(CONFIG)
+        if IS_WIN:
+            config_path = config_path.lower()
+        identity = hashlib.sha256(config_path.encode("utf-8")).hexdigest()
+        if (isinstance(health, dict) and health.get("ok") is True
+                and health.get("product") == "zen-dock" and health.get("configId") == identity):
+            return health
+    except (OSError, ValueError, http.client.HTTPException):
+        pass
+    finally:
+        connection.close()
+    return None
+
+
+def node_command() -> str | None:
+    if FROZEN:
+        node = ROOT / "node.exe"
+        return str(node) if node.is_file() else None
+    return shutil.which("node")
+
+
+@contextmanager
+def external_dll_search():
+    # Node and the tools it launches use Windows' normal DLL search order.
+    if FROZEN:
+        kernel32.SetDllDirectoryW(None)
+    try:
+        yield
+    finally:
+        if FROZEN:
+            kernel32.SetDllDirectoryW(str(ASSETS))
 
 
 def start_server(port: int) -> subprocess.Popen | None:
-    node = shutil.which("node")
+    node = node_command()
     if not node:
-        alert("Zen-Dock", "找不到 node。先装 Node.js 20+ 并确保它在 PATH 里。")
+        message = "找不到安装包内的 node.exe，请修复 Zen-Dock 安装。" if FROZEN else "找不到 node，请在 PATH 中配置 Node.js 20+。"
+        alert("Zen-Dock", message)
         return None
 
     log(f"启动 node: {node} index.mjs --no-open --port {port}")
     SERVER_LOG.parent.mkdir(parents=True, exist_ok=True)
-    out = open(SERVER_LOG, "ab", buffering=0)
-    proc = subprocess.Popen(
-        [node, "index.mjs", "--no-open", "--port", str(port)],
-        cwd=str(ROOT),
-        stdout=out,
-        stderr=out,
-        stdin=subprocess.DEVNULL,
-        creationflags=NO_WINDOW,
-    )
-    if not wait_port(port, 25):
-        alert(
-            "Zen-Dock",
-            f"服务没能在 25 秒内起来。\n\n端口 {port} 可能被别的程序占了，"
-            f"或者 node 启动失败。\n日志：{SERVER_LOG}",
+    with open(SERVER_LOG, "ab", buffering=0) as out, external_dll_search():
+        proc = subprocess.Popen(
+            [node, "index.mjs", "--no-open", "--port", str(port), "--host", "127.0.0.1"],
+            cwd=str(ROOT), stdout=out, stderr=out, stdin=subprocess.DEVNULL, creationflags=NO_WINDOW,
         )
-        kill_tree(proc)
-        return None
-    log(f"服务就绪 http://127.0.0.1:{port}/")
-    return proc
+    deadline = time.monotonic() + 25
+    while time.monotonic() < deadline:
+        health = hub_health(port)
+        if health and health.get("pid") == proc.pid:
+            log(f"服务就绪 http://127.0.0.1:{port}/")
+            return proc
+        if proc.poll() is not None:
+            break
+        time.sleep(0.15)
+    kill_tree(proc)
+    return None
 
 
 def kill_tree(proc: subprocess.Popen) -> None:
@@ -161,15 +205,9 @@ def kill_tree(proc: subprocess.Popen) -> None:
         return
     log(f"清理 node pid={proc.pid}")
     try:
-        if IS_WIN:
-            subprocess.run(
-                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                capture_output=True,
-                creationflags=NO_WINDOW,
-            )
-        else:
-            proc.terminate()
-            proc.wait(timeout=5)
+        # Popen terminates through the process handle it already owns on Windows.
+        proc.terminate()
+        proc.wait(timeout=5)
     except Exception as e:
         log(f"清理失败：{e}")
 
@@ -185,21 +223,6 @@ def read_settings() -> dict:
     except Exception as e:
         log(f"读配置失败，按默认处理：{e}")
         return {}
-
-
-def save_setting(key: str, value) -> None:
-    try:
-        cfg = json.loads(CONFIG.read_text(encoding="utf-8"))
-    except Exception as e:
-        log(f"写设置失败，读不到配置：{e}")
-        return
-    cfg.setdefault("settings", {})[key] = value
-    try:
-        tmp = CONFIG.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        tmp.replace(CONFIG)
-    except Exception as e:
-        log(f"写设置失败：{e}")
 
 
 # ---------- 窗口查找 ----------
@@ -252,153 +275,21 @@ def force_foreground(hwnd: int) -> bool:
         return False
 
 
-# ---------- 单实例 ----------
-#
-# 判据用命名互斥体（内核对象，进程一死就自动释放，不会留脏锁），
-# 唤醒用本地 TCP 小口子（第一实例把端口写进 instance.json）。
-# 为什么不用 FindWindow 当判据：坞窗口、主窗口都叫 Zen-Dock*，而且窗口可能
-# 被隐藏，靠标题猜不可靠。互斥体是唯一的权威判定。
-
-_instance_mutex = None  # 必须常驻引用，句柄一被回收互斥体就没了
-
-
-def acquire_instance_lock() -> bool:
-    """第一个实例返回 True；已有实例在跑返回 False。"""
-    global _instance_mutex
-    try:
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        k32.CreateMutexW.restype = wintypes.HANDLE
-        _instance_mutex = k32.CreateMutexW(None, False, MUTEX_NAME)
-        if not _instance_mutex:
-            log("CreateMutexW 失败，按单实例放行")
-            return True
-        return ctypes.get_last_error() != ERROR_ALREADY_EXISTS
-    except Exception as e:
-        log(f"单实例检测异常（放行）：{e}")
-        return True
-
-
-def pid_alive(pid: int) -> bool:
-    if not pid:
-        return False
-    try:
-        h = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
-        if not h:
-            return False
-        code = wintypes.DWORD()
-        ok = kernel32.GetExitCodeProcess(h, ctypes.byref(code))
-        kernel32.CloseHandle(h)
-        return bool(ok) and code.value == STILL_ACTIVE
-    except Exception:
-        return False
-
-
-def read_instance() -> dict:
-    try:
-        return json.loads(INSTANCE_FILE.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
-
-
-def write_instance(wake_port: int) -> None:
-    try:
-        INSTANCE_FILE.write_text(
-            json.dumps(
-                {"pid": os.getpid(), "wake": wake_port, "startedAt": int(time.time() * 1000)},
-                ensure_ascii=False,
-            )
-            + "\n",
-            encoding="utf-8",
-        )
-    except Exception as e:
-        log(f"写 instance.json 失败（唤醒通道仍可用）：{e}")
-
-
-def clear_instance() -> None:
-    """只删自己写的，别把后起的实例的登记删掉。"""
-    try:
-        if read_instance().get("pid") == os.getpid():
-            INSTANCE_FILE.unlink(missing_ok=True)
-    except Exception:
-        pass
-
-
-def start_wake_server(on_show) -> int:
-    """起一个只认 show 的本地小口子，返回实际端口（失败 0）。
-
-    故意用系统分配的随机端口 + instance.json 记录，而不是固定 port+1：
-    固定端口一旦被别的程序占住，唤醒就永久失效，而随机端口不会冲突。
-    """
-    srv = None
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        # 不设 SO_REUSEADDR：Windows 上它允许抢占别人已经监听的端口，
-        # 会出现"两个实例都绑成功、请求随机落到一个"的鬼事。
-        s.bind(("127.0.0.1", 0))
-        s.listen(4)
-        srv = s
-    except OSError as e:
-        log(f"唤醒口绑定失败：{e}")
-        return 0
-
-    def loop() -> None:
-        while True:
-            try:
-                conn, _ = srv.accept()
-            except OSError:
-                return
-            with conn:
-                try:
-                    conn.settimeout(1.5)
-                    data = conn.recv(64).strip().lower()
-                    if data.startswith(b"show"):
-                        log("收到唤醒请求，显示主窗口")
-                        on_show()
-                        conn.sendall(b"ok\n")
-                    elif data.startswith(b"ping"):
-                        conn.sendall(b"ok\n")
-                    else:
-                        conn.sendall(b"?\n")
-                except Exception:
-                    pass
-
-    threading.Thread(target=loop, daemon=True).start()
-    return srv.getsockname()[1]
-
-
-def wake_existing(timeout: float = 4.0) -> bool:
-    """叫醒已经在跑的实例：先走唤醒口，再降级到 Win32 直接显示窗口。"""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        info = read_instance()
-        port, pid = int(info.get("wake") or 0), int(info.get("pid") or 0)
-        if port and pid_alive(pid):
-            try:
-                with socket.create_connection(("127.0.0.1", port), timeout=1.5) as s:
-                    s.sendall(b"show\n")
-                    s.settimeout(1.0)
-                    if s.recv(8).strip() == b"ok":
-                        log(f"已通过唤醒口叫起实例 pid={pid}")
-                        return True
-            except Exception as e:
-                log(f"唤醒口没通（{type(e).__name__}），改试 Win32")
-                break
-        # 第一个实例可能还在启动、没写登记文件，给它一点时间
-        time.sleep(0.25)
-
+def restore_existing_window() -> bool:
     hits = find_windows(MAIN_TITLE)
-    if hits:
-        user32.ShowWindow(hits[0], SW_RESTORE)
-        force_foreground(hits[0])
-        log("已用 Win32 直接唤起已有窗口")
-        return True
-    log("找不到已有实例的窗口")
-    return False
+    if not hits:
+        log("找不到已有实例的窗口")
+        return False
+    user32.ShowWindow(hits[0], SW_RESTORE)
+    force_foreground(hits[0])
+    log("已用 Win32 直接唤起已有窗口")
+    return True
 
 
 # ---------- 鼠标附近定位 ----------
 
 MONITOR_DEFAULTTONEAREST = 2
+MONITOR_DEFAULTTOPRIMARY = 1
 
 
 class MONITORINFO(ctypes.Structure):
@@ -408,6 +299,33 @@ class MONITORINFO(ctypes.Structure):
         ("rcWork", wintypes.RECT),
         ("dwFlags", wintypes.DWORD),
     ]
+
+
+class WINDOWPLACEMENT(ctypes.Structure):
+    _fields_ = [
+        ("length", wintypes.UINT),
+        ("flags", wintypes.UINT),
+        ("showCmd", wintypes.UINT),
+        ("ptMinPosition", wintypes.POINT),
+        ("ptMaxPosition", wintypes.POINT),
+        ("rcNormalPosition", wintypes.RECT),
+    ]
+
+
+user32.GetWindowPlacement.argtypes = [
+    wintypes.HWND, ctypes.POINTER(WINDOWPLACEMENT)
+]
+user32.GetWindowPlacement.restype = wintypes.BOOL
+user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
+user32.MonitorFromPoint.restype = wintypes.HANDLE
+user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+user32.MonitorFromWindow.restype = wintypes.HANDLE
+user32.GetMonitorInfoW.argtypes = [
+    wintypes.HANDLE, ctypes.POINTER(MONITORINFO)
+]
+user32.GetMonitorInfoW.restype = wintypes.BOOL
+user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+user32.GetSystemMetrics.restype = ctypes.c_int
 
 
 RGN_DIFF = 4
@@ -560,6 +478,10 @@ class Api:
     def hotkey_status(self, *_):
         return self._app.hotkey_status()
 
+    def get_theme(self, surface: str = "main", *_):
+        """Cached palette for pywebviewready fallback; never samples."""
+        return self._app.get_theme_palette(surface)
+
     def open_dock(self, *_):
         self._app.open_dock()
         return True
@@ -600,30 +522,41 @@ class Api:
 
 
 class App:
-    def __init__(self, port: int, host: str) -> None:
+    def __init__(self, port: int, host: str, startup: MainWindowStartup) -> None:
         self.port = port
         self.host = host
+        self.startup = startup
         self.main = None
         self.dock = None      # 面板形态的 pywebview 窗口
         self.ring = None      # 圆环形态的分层窗口（shell/ring.py）
+        self._ring_lock = threading.Lock()
         self.tray = Tray()
         self.hotkey = HotkeyListener()
         self.hotkey_want = read_settings().get("hotkey") or "alt+x"
-        self.quitting = False
         self.api = Api(self)
-        # 静默启动不建主窗口，主线程要靠这个事件被叫醒（见 wait_for_main_request）
-        self._window_requested = threading.Event()
-        self._window_show = True   # 被叫醒时主窗口要不要显示（面板坞只需要 GUI 循环）
-        self._pending_dock = False # 叫醒原因：面板形态的坞要等 GUI 循环起来再开
         self._page_ready = False   # 页面 load 完之前，JS 调用先排队
         self._pending_js = []
-        self._flash_on_load = False
+        self._pending_theme = set() # 页面没 ready 时只补一次主题
         self._main_hwnd = 0        # 主窗口句柄缓存
         self.maxed = False         # 自绘最大化状态（无边框窗口不能靠 IsZoomed 判断）
         self._restore_rect = None  # 最大化前的窗口矩形
         self._drag_origin = None   # 拖动起点（窗口左上角）
         self._resize_state = None  # 缩放起点（初始矩形 + 方向）
         self.min_size = (900, 600) # 和 create_window 的 min_size 保持一致
+
+        # 每块 UI 的调色板独立；采样只在「从隐藏/新建进入可见」时发生一次。
+        self._theme_palettes = {
+            "main": theme.fallback_palette("main"),
+            "dock": theme.fallback_palette("dock"),
+        }
+        self._main_palette = None
+        self._dock_palette = None
+        self._main_visible = False
+        self._dock_ready = False
+
+    @property
+    def quitting(self) -> bool:
+        return self.startup.quitting
 
     # ---- 主窗口的窗口操作（无边框，全部走 Win32）----
     def main_hwnd(self) -> int:
@@ -754,6 +687,7 @@ class App:
         self.tray.ensure(self)
         try:
             user32.ShowWindow(hwnd, SW_MINIMIZE)
+            self._main_visible = False
             log("主窗口已最小化")
         except Exception as e:
             log(f"最小化失败：{e}")
@@ -824,20 +758,174 @@ class App:
                 hwnd = self.main_hwnd()
                 if hwnd and user32.IsWindowVisible(hwnd):
                     user32.ShowWindow(hwnd, SW_HIDE)
+                self._main_visible = False
                 log("已最小化到托盘")
                 return
             log("托盘不可用，改为直接退出")
         self.request_quit()
 
+    # ---- 自适应主题 ----
+
+    def _window_on_screen(self, hwnd: int) -> bool:
+        if not hwnd:
+            return False
+        try:
+            return bool(user32.IsWindowVisible(hwnd)) and not bool(user32.IsIconic(hwnd))
+        except Exception:
+            return False
+
+    def _main_visible_now(self) -> bool:
+        return self._window_on_screen(self.main_hwnd())
+
+    def _dock_visible_now(self) -> bool:
+        hits = find_windows(DOCK_TITLE)
+        return self._window_on_screen(hits[0]) if hits else False
+
+    def _sample_palette(self, surface: str, rect) -> dict:
+        """Sample once, before the window covers the region, and cache it."""
+        try:
+            palette, _stats = theme.palette_for_rect(
+                surface, rect, windows_dark=theme.windows_apps_dark()
+            )
+            log(f"主题[{surface}] mode={palette['mode']}")
+        except Exception as e:
+            log(f"取色失败，用安全配色[{surface}]：{type(e).__name__}: {e}")
+            palette = theme.fallback_palette(surface, theme.windows_apps_dark())
+        self._theme_palettes[surface] = palette
+        return palette
+
+    def get_theme_palette(self, surface: str = "main") -> dict:
+        """Cached palette for pywebview.api.get_theme; never samples."""
+        surface = (surface or "main").strip().lower()
+        if surface not in ("main", "dock"):
+            surface = "main"
+        palette = self._theme_palettes.get(surface)
+        if palette is None:
+            palette = theme.fallback_palette(surface)
+            self._theme_palettes[surface] = palette
+        return dict(palette)
+
+    def _apply_web_theme(self, surface: str, win, palette: dict | None = None) -> bool:
+        """Apply a cached palette to an already-loaded WebView.
+
+        The first navigation carries the same JSON in ``#zd-theme=`` so the
+        page can style itself before paint.  This path only handles a reused
+        WebView (or a page that became ready after the navigation).
+        """
+        if win is None:
+            return False
+        palette = palette or self.get_theme_palette(surface)
+        if surface == "main" and not self._page_ready:
+            self._pending_theme.add("main")
+            return False
+        payload = json.dumps(
+            theme.compact_palette(palette), separators=(",", ":"), ensure_ascii=False
+        )
+        js = (
+            "window.__zenDockApplyTheme && "
+            "window.__zenDockApplyTheme(%s);" % payload
+        )
+
+        try:
+            # pywebview's WebView2 evaluate_js already marshals to the UI
+            # scheduler and waits for its callback; an outer Invoke deadlocks.
+            win.evaluate_js(js)
+            return True
+        except Exception as e:
+            log(f"应用主题[{surface}]失败：{type(e).__name__}: {e}")
+            return False
+
+    def _flush_pending_theme(self) -> None:
+        if "main" not in self._pending_theme:
+            return
+        self._pending_theme.discard("main")
+        self._apply_web_theme("main", self.main)
+
+    def _window_region_rect(self, hwnd: int):
+        """The rectangle a window will cover after it becomes visible."""
+        if not hwnd:
+            return None
+        try:
+            # A maximized main window covers the work area, but the dock is a
+            # separate popup whose own rect must never inherit that state.
+            if self.maxed and hwnd == self.main_hwnd():
+                work = self._work_area(hwnd)
+                if work is not None:
+                    return (
+                        work.left, work.top,
+                        max(1, work.right - work.left),
+                        max(1, work.bottom - work.top),
+                    )
+            r = wintypes.RECT()
+            if user32.IsIconic(hwnd):
+                wp = WINDOWPLACEMENT()
+                wp.length = ctypes.sizeof(WINDOWPLACEMENT)
+                if not user32.GetWindowPlacement(hwnd, ctypes.byref(wp)):
+                    return None
+                r = wp.rcNormalPosition
+            elif not user32.GetWindowRect(hwnd, ctypes.byref(r)):
+                return None
+            w = max(0, r.right - r.left)
+            h = max(0, r.bottom - r.top)
+            if w < 16 or h < 16:
+                return None
+            return (r.left, r.top, w, h)
+        except Exception as e:
+            log(f"取主窗口区域失败：{e}")
+            return None
+
+    def _initial_main_rect(self, width: int = 1280, height: int = 860):
+        """Estimated first-show rectangle for the centered main window.
+
+        pywebview centers the window on the primary monitor.  Sampling this
+        rectangle before create_window lets the first navigation get an
+        adaptive palette without waiting for the window to cover the desktop.
+        """
+        try:
+            pt = wintypes.POINT(0, 0)
+            hmon = user32.MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY)
+            mi = MONITORINFO()
+            mi.cbSize = ctypes.sizeof(MONITORINFO)
+            if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                work = mi.rcWork
+            else:
+                work = wintypes.RECT(
+                    0, 0, user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
+                )
+            x = work.left + max(0, (work.right - work.left - width) // 2)
+            y = work.top + max(0, (work.bottom - work.top - height) // 2)
+            return (x, y, width, height)
+        except Exception:
+            return (0, 0, width, height)
+
+    def _dock_region_rect(self, fallback_xy):
+        hits = find_windows(DOCK_TITLE)
+        if hits:
+            rect = self._window_region_rect(hits[0])
+            if rect:
+                return rect
+        x, y = fallback_xy
+        return (x, y, DOCK_W, DOCK_H)
+
     # ---- 窗口 ----
     def show_main(self) -> None:
-        if self.main is None:
-            # 静默启动时窗口还没建。pywebview.start() 只能跑在主线程上，
-            # 这里把请求交给主线程，由它建窗口并起 GUI 循环。
-            log("show_main: 主窗口还没建，转交主线程创建")
-            self._window_show = True
-            self._window_requested.set()
+        self.startup.request_show()
+
+    def _show_main_ready(self) -> None:
+        if self.quitting:
             return
+        # 只在新一轮「隐藏/最小化 → 可见」时重新取色。窗口已经在前台时
+        # 再点托盘/热键属于同一可见会话，不能重新采样、也不能重新套主题。
+        was_visible = self._main_visible and self._main_visible_now()
+        if not was_visible:
+            hwnd = self.main_hwnd()
+            rect = self._window_region_rect(hwnd) or self._initial_main_rect()
+            palette = self._sample_palette("main", rect)
+            self._main_palette = palette
+            # 先改宿主窗体底色再显示，避免 WebView 透明抗锯齿带露出旧底色。
+            self._paint_form_backdrop(self.main, theme.hex_to_rgb(palette["bg"]))
+            self._apply_web_theme("main", self.main, palette)
+
         try:
             self.main.show()
             self.main.restore()
@@ -855,9 +943,9 @@ class App:
             log("show_main: 已用 Win32 强制显示并置前")
         else:
             log("show_main: 找不到主窗口句柄")
+        self._main_visible = True
 
-        # 页面内淡入。托盘/唤醒口进来时是子线程，evaluate_js 可能撞上
-        # WebView2 的 COM 线程限制；call_main_js 内部已兜底，失败只是没动画。
+        # pywebview 会把 JS 调用交给 WebView2 的线程并等待结果。
         self.call_main_js("flashIn", {})
 
     def call_main_js(self, fn: str, arg) -> None:
@@ -881,15 +969,7 @@ class App:
         pending, self._pending_js = self._pending_js, []
         for fn, arg in pending:
             self._eval_main_js(fn, arg)
-
-    def wait_for_main_request(self) -> None:
-        """静默启动：主线程在这里让位，直到托盘/唤醒口/圆环第一次要窗口。
-
-        托盘（pystray）和热键（RegisterHotKey + 自己的消息循环）都是独立线程，
-        所以主线程可以什么都不跑；真正要的是 pywebview.start() 必须由主线程调。
-        """
-        self._window_requested.wait()
-        self._window_requested.clear()
+        self._flush_pending_theme()
 
     # ---- 拓展坞 ----
     def toggle_dock(self) -> None:
@@ -904,23 +984,34 @@ class App:
         except Exception as e:
             log(f"切换拓展坞失败：{type(e).__name__}: {e}")
 
-    def open_dock(self) -> None:
+    def open_dock(self, *, force_panel: bool = False) -> None:
+        if self.quitting:
+            return
         # 圆环形态走分层窗口自绘：真 per-pixel alpha，第一帧就是完整 UI。
         # 面板形态还是 pywebview —— 它是规规矩矩的矩形窗口，不需要透明。
-        if (read_settings().get("dockMode") or "ring") == "ring":
+        if not force_panel and (read_settings().get("dockMode") or "ring") == "ring":
             self._open_ring()
             return
 
-        if self.main is None:
+        if not self.startup.request_panel(force_panel):
             # 面板坞也要 pywebview 的 GUI 循环。静默启动下先让主线程建窗口
             # （隐藏着，不打扰），循环起来后再由 on_ready 把坞开出来。
             log("面板坞需要 GUI 循环，转交主线程创建")
-            self._pending_dock = True
-            self._window_show = False
-            self._window_requested.set()
             return
 
+        w, h = DOCK_W, DOCK_H
+        x, y = cursor_anchor(w, h)
+
         if self.dock is not None:
+            # 已加载的坞从隐藏回到可见才重新取色；首次还在加载中的复入
+            # 不能把同一轮创建误判成新一轮。
+            if self._dock_ready and not self._dock_visible_now():
+                palette = self._sample_palette(
+                    "dock", self._dock_region_rect((x, y))
+                )
+                self._dock_palette = palette
+                self._paint_form_backdrop(self.dock, theme.hex_to_rgb(palette["bg"]))
+                self._apply_web_theme("dock", self.dock, palette)
             try:
                 self.dock.show()
                 self.dock.restore()
@@ -929,13 +1020,18 @@ class App:
             return
         import webview
 
-        w, h = DOCK_W, DOCK_H
-        x, y = cursor_anchor(w, h)
+        # 面板坞是新建窗口：采样必须在 create_window 之前，URL 里的首帧
+        # 主题也用同一份缓存，Luna 侧可在首次绘制前直接读 hash。
+        palette = self._sample_palette("dock", (x, y, w, h))
+        self._dock_palette = palette
+        dock_url = theme.with_theme_url(
+            f"http://{self.host}:{self.port}/dock", palette
+        )
 
         try:
             win = webview.create_window(
                 DOCK_TITLE,
-                url=f"http://{self.host}:{self.port}/dock",
+                url=dock_url,
                 width=w,
                 height=h,
                 x=x,
@@ -945,7 +1041,7 @@ class App:
                 on_top=True,
                 resizable=False,
                 js_api=self.api,
-                background_color="#0b0e14",
+                background_color=palette["bg"],
             )
         except Exception as e:
             log(f"打开拓展坞失败：{e}")
@@ -953,37 +1049,51 @@ class App:
             return
 
         self.dock = win
+        self._dock_ready = False
         win.events.closed += self._on_dock_closed
-        log(f"拓展坞已打开 ({x},{y}) 形态=面板")
+
+        def on_dock_loaded() -> None:
+            # loaded 在 UI 线程上跑：这里刷宿主底色是安全的。主题已在首帧
+            # hash 里，重复套一次只是给 get_theme 路径兜底，不再采样。
+            if self.dock is not win:
+                return
+            pal = self._dock_palette or self.get_theme_palette("dock")
+            self._paint_form_backdrop(win, theme.hex_to_rgb(pal["bg"]))
+            self._apply_web_theme("dock", win, pal)
+            self._dock_ready = True
+
+        win.events.loaded += on_dock_loaded
+        log(f"拓展坞已打开 ({x},{y}) 形态=面板 主题={palette['mode']}")
         threading.Thread(target=self._watch_dock_focus, args=(win,), daemon=True).start()
 
     # ---- 圆环坞 ----
 
+    def _get_ring(self):
+        from ring import RingDock
+
+        with self._ring_lock:
+            if self.ring is None and not self.quitting:
+                self.ring = RingDock(
+                    port=self.port,
+                    on_home=self._dock_home,
+                    on_logs=self._dock_logs,
+                    on_closed=self._dock_ring_closed,
+                )
+            return self.ring
+
     def _open_ring(self) -> None:
         try:
-            from ring import RingDock
+            ring = self._get_ring()
         except Exception as e:
             log(f"加载圆环坞失败，退回面板形态：{type(e).__name__}: {e}")
             self._open_panel_fallback()
             return
-
-        if self.ring is None:
-            self.ring = RingDock(
-                port=self.port,
-                on_home=self._dock_home,
-                on_logs=self._dock_logs,
-                on_closed=self._dock_ring_closed,
-            )
-        self.ring.show()
+        if ring is not None:
+            ring.show()
 
     def _open_panel_fallback(self) -> None:
-        """圆环坞起不来时的兜底：临时把形态当面板处理。"""
-        saved = read_settings().get("dockMode")
-        save_setting("dockMode", "panel")
-        try:
-            self.open_dock()
-        finally:
-            save_setting("dockMode", saved or "ring")
+        """圆环坞起不来时，显式请求面板兜底，不改用户设置。"""
+        self.open_dock(force_panel=True)
 
     def _dock_home(self) -> None:
         """圆环 12 点那块「主页」：关坞之后把主窗口叫出来。
@@ -1030,13 +1140,26 @@ class App:
             clr.AddReference("System.Drawing")
             from System.Drawing import Color
 
-            win.native.BackColor = Color.FromArgb(*rgb)
+            native = win.native
+
+            def apply_color() -> None:
+                native.BackColor = Color.FromArgb(*rgb)
+
+            # show_main / 托盘回调跑在子线程；WinForms 控件属性必须回到 UI
+            # 线程设置。loaded 事件本来就在 UI 线程，走下面的直设分支。
+            if bool(getattr(native, "InvokeRequired", False)):
+                from System import Action
+
+                native.Invoke(Action(apply_color))
+            else:
+                apply_color()
             log(f"窗体底色已设为 #{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}")
         except Exception as e:
             log(f"设置窗体底色失败（不影响使用）：{type(e).__name__}: {e}")
 
     def _on_dock_closed(self) -> None:
         self.dock = None
+        self._dock_ready = False
         log("拓展坞已关闭")
 
     def close_dock(self) -> None:
@@ -1044,6 +1167,7 @@ class App:
             self.ring.close(animated=False)
         win = self.dock
         self.dock = None
+        self._dock_ready = False
         if win is not None:
             try:
                 win.destroy()
@@ -1131,8 +1255,36 @@ class App:
                 pass
             return {"ok": False, "error": str(e), "spec": old}
 
+        # Persist through the hub API so settings updates use the same
+        # transactional path as the rest of the application.
+        body = json.dumps({"hotkey": got}).encode("utf-8")
+        request = urllib.request.Request(
+            f"http://{self.host}:{self.port}/api/settings",
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=8) as response:
+                result = json.loads(response.read().decode("utf-8"))
+            if not result.get("ok"):
+                raise RuntimeError(result.get("error") or "服务未确认设置已保存")
+        except Exception as e:
+            log(f"保存热键设置失败：{e}")
+            restore_error = None
+            try:
+                self.hotkey.start(old, self.toggle_dock)
+            except Exception as exc:
+                restore_error = exc
+                log(f"恢复旧热键失败（{old}）：{restore_error}")
+            message = f"保存设置失败：{e}"
+            if restore_error is None:
+                message = f"热键已恢复；{message}"
+            else:
+                message = f"恢复旧热键也失败：{restore_error}；{message}"
+            return {"ok": False, "error": message, "spec": old}
+
         self.hotkey_want = got
-        save_setting("hotkey", got)
         log(f"热键已切换到：{got}")
         return {"ok": True, "spec": got}
 
@@ -1145,88 +1297,152 @@ class App:
 
     # ---- 退出 ----
     def request_quit(self) -> None:
-        self.quitting = True
-        self._window_requested.set()  # 主线程可能正卡在等窗口请求
+        if not self.startup.request_quit():
+            return
         self.close_dock()
         # 圆环坞的窗口是常驻复用的，hide 不等于结束 —— 退出时必须真销毁，
         # 否则它的消息循环线程会一直吊着。
         if self.ring is not None:
             self.ring.destroy()
+        self.destroy_main_if_requested()
+
+    def destroy_main_if_requested(self) -> None:
+        if not self.startup.claim_window_destroy():
+            return
         try:
-            if self.main is not None:
-                self.main.destroy()
+            self.main.destroy()
         except Exception as e:
             log(f"销毁主窗口失败：{e}")
 
 
-def warm_ring_backend() -> None:
-    """后台预热圆环坞的 GDI+ 栈。
-
-    `clr.AddReference("System.Drawing")` 首次要 800ms 以上。不预热的话，用户
-    第一次按热键唤坞会等整整一秒才看到东西 —— 那正是"点了没反应"的观感。
-    放后台跑，等真正唤出时 `_load_gdip()` 直接命中缓存。
-    """
-    t0 = time.perf_counter()
+def warm_ring_backend(app: App) -> None:
+    """独立于主窗口预热隐藏圆环，首次唤出复用原生绘制资源。"""
     try:
-        import numpy  # noqa: F401  每帧的预乘 alpha 转换要用，一起预热掉
-        import ring
-
-        ring._load_gdip()
-        log(f"GDI+ 已预热（{int((time.perf_counter() - t0) * 1000)}ms）")
+        if (read_settings().get("dockMode") or "ring") == "ring":
+            ring = app._get_ring()
+            if ring is not None:
+                ring.prepare()
     except Exception as e:
-        log(f"GDI+ 预热失败（不影响面板形态）：{type(e).__name__}: {e}")
+        log(f"圆环预热失败：{type(e).__name__}: {e}")
 
 
 def main() -> int:
+    if FROZEN:
+        os.environ["ZEN_DOCK_DATA_DIR"] = str(DATA_ROOT)
+        os.environ["ZEN_DOCK_DESKTOP_EXE"] = str(Path(sys.executable).resolve())
+    SHELL_DATA.mkdir(parents=True, exist_ok=True)
     setup_logging()
 
     parser = argparse.ArgumentParser(description="Zen-Dock 桌面窗口")
-    parser.add_argument("--port", type=int, default=7717)
-    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int)
+    parser.add_argument("--host", choices=("127.0.0.1",), default="127.0.0.1")
     parser.add_argument("--hidden", action="store_true", help="静默启动：不显示窗口，直接进托盘")
     parser.add_argument("--auto-close", type=float, default=0, help=argparse.SUPPRESS)
     parser.add_argument("--multi", action="store_true", help=argparse.SUPPRESS)  # 跳过单实例判定，仅测试用
     args = parser.parse_args()
+    if args.port is None:
+        try:
+            args.port = json.loads(CONFIG.read_text(encoding="utf-8")).get("port", 7717)
+        except (OSError, ValueError, AttributeError):
+            args.port = 7717
+    if not isinstance(args.port, int) or not 1 <= args.port <= 65535:
+        alert("Zen-Dock", "端口必须是 1 到 65535 之间的整数。")
+        return 1
 
     log("=" * 50)
     log(f"Zen-Dock desktop shell{' (hidden)' if args.hidden else ''}")
 
-    # 单实例必须在 import webview 之前判：两个进程同时初始化 WebView2 的
-    # user data folder 会互相踩，甚至直接 E_ABORT。
-    if not args.multi and not acquire_instance_lock():
-        log("已有实例在跑，按单实例策略只保留一个")
-        if args.hidden:
-            log("这次是静默启动，直接退出（不打扰已在跑的那个）")
-        elif wake_existing():
-            log("已唤起已有实例，本进程退出")
-        else:
-            log("唤不起来，但也不再开第二个，本进程退出")
-        return 0
+    startup = MainWindowStartup()
+    # WebView2 和 Hub 启动之前就登记唤醒入口，早到的请求先合并在 startup。
+    digest = hashlib.sha256(os.path.normcase(str(DATA_ROOT)).encode("utf-8")).hexdigest()[:24]
+    profile = "Installed" if FROZEN and DATA_ROOT == DEFAULT_DATA.resolve() else digest
+    with DesktopInstance(INSTANCE_FILE, log, WindowsInstancePlatform(f"Local\\Zen-Dock-{profile}")) as instance:
+        if not args.multi:
+            if not instance.claim():
+                if not args.hidden:
+                    instance.wake(restore_existing_window)
+                log("已有实例在跑，本进程退出")
+                return 0
+            instance.publish(startup.request_show)
+        return run_desktop(args, startup)
 
-    import webview  # 放这里，出错时日志已经就绪
 
+def run_desktop(args: argparse.Namespace, startup: MainWindowStartup) -> int:
     server_proc = None
-    if port_open(args.port):
-        log(f"端口 {args.port} 已有服务在跑，直接连过去")
-    else:
-        server_proc = start_server(args.port)
-        if server_proc is None:
-            return 1
+    app = None
+    try:
+        import webview
 
-    WEBVIEW_DATA.mkdir(parents=True, exist_ok=True)
+        if hub_health(args.port):
+            log(f"复用端口 {args.port} 上的 Zen-Dock hub")
+        elif port_open(args.port):
+            raise RuntimeError(f"端口 {args.port} 已被其他实例或程序占用，请换用其他端口。")
+        else:
+            server_proc = start_server(args.port)
+            if server_proc is None and not hub_health(args.port):
+                raise RuntimeError(f"无法启动端口 {args.port} 的 hub。\n日志：{SERVER_LOG}")
 
-    app = App(args.port, args.host)
+        app = App(args.port, args.host, startup)
+        run_webview(args, app, webview)
+        log("窗口已关闭" if app.main is not None else "主窗口未创建，直接退出")
+        return 0
+    except Exception as e:
+        traceback.print_exc()
+        alert("Zen-Dock", f"窗口启动失败：\n{type(e).__name__}: {e}")
+        return 1
+    finally:
+        startup.request_quit()
+        if app is not None:
+            app.hotkey.stop()
+            app.tray.stop()
+        if server_proc is not None and server_proc.poll() is None:
+            try:
+                with external_dll_search():
+                    control = subprocess.Popen(
+                        [node_command(), str(ROOT / "bin" / "prepare-hub.mjs"), "--port", str(args.port),
+                         "--host", args.host, "--stop", "--expected-pid", str(server_proc.pid)], cwd=ROOT,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW,
+                    )
+                with control:
+                    try:
+                        exit_code = control.wait(timeout=12)
+                    except subprocess.TimeoutExpired:
+                        control.kill()
+                        raise
+                if exit_code == 0:
+                    server_proc.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired, TypeError) as error:
+                log(f"hub 退出失败：{error}")
+            finally:
+                kill_tree(server_proc)
+
+
+def run_webview(args: argparse.Namespace, app: App, webview) -> None:
+    startup = app.startup
 
     def build_main(show: bool) -> None:
         """建主窗口（连同 WebView2）。静默启动时留到第一次需要才调。"""
         WEBVIEW_DATA.mkdir(parents=True, exist_ok=True)
+        # 首次可见走之前先对「窗口将要覆盖的区域」取一次色；延迟创建的隐藏
+        # 窗口先带安全配色首航，真正 show_main 时会重采样并重新套主题。
+        _, _, main_w, main_h = app._initial_main_rect()
+        palette = (
+            app._sample_palette("main", app._initial_main_rect(main_w, main_h))
+            if show
+            else app.get_theme_palette("main")
+        )
+        app._main_palette = palette
+        app._main_visible = False
+        main_url = theme.with_theme_url(
+            f"http://{args.host}:{args.port}/", palette
+        )
         app.main = webview.create_window(
             "Zen-Dock",
-            url=f"http://{args.host}:{args.port}/",
-            width=1280,
-            height=860,
+            url=main_url,
+            width=main_w,
+            height=main_h,
             min_size=(900, 600),
-            background_color="#0b0e14",
+            background_color=palette["bg"],
             hidden=not show,
             # 主窗口也是无边框：标题栏和窗口按钮由页面自绘（panel.js 的 #titlebar），
             # 边框则内化成一圈 inset 描边，跟拓展坞的无边框风格统一。
@@ -1237,16 +1453,26 @@ def main() -> int:
         )
 
         def on_ready() -> None:
-            """WebView2 的宿主窗口这时才真正存在，可以刷底色了。"""
-            app._paint_form_backdrop(app.main, (11, 14, 20))  # #0b0e14 = --bg
+            if app.quitting:
+                return
+            pal = app._main_palette or app.get_theme_palette("main")
+            app._paint_form_backdrop(app.main, theme.hex_to_rgb(pal["bg"]))
             app.mark_page_ready()
-            if app._flash_on_load:
+            app._main_visible = app._main_visible_now()
+            pending_show, pending_panel = startup.page_ready(show, app._show_main_ready)
+            if pending_show:
+                app._show_main_ready()
+            elif args.hidden and show:
                 app.call_main_js("flashIn", {})
-            if app._pending_dock:
-                app._pending_dock = False
-                app.open_dock()
+            if pending_panel is not None:
+                app.open_dock(force_panel=pending_panel)
+
+        def on_shown() -> None:
+            startup.window_shown()
+            app.destroy_main_if_requested()
 
         app.main.events.loaded += on_ready
+        app.main.events.shown += on_shown
 
         def on_closing() -> bool:
             """返回 False 可以拦下这次关闭。"""
@@ -1256,6 +1482,7 @@ def main() -> int:
             if action == "tray" or args.hidden:
                 if app.tray.ensure(app):
                     app.main.hide()
+                    app._main_visible = False
                     log("已最小化到托盘")
                     return False
                 log("托盘不可用，改为直接退出")
@@ -1267,58 +1494,35 @@ def main() -> int:
     # WebView2 那一整套（含 .NET CLR）等到第一次真正要窗口时再初始化。
     if args.hidden:
         app.tray.ensure(app)  # 没有托盘就没人能把窗口叫出来
-    else:
-        build_main(show=True)
-
-    # 唤醒口要在等待之前就位，否则第二个实例起来时找不到入口
-    wake_port = start_wake_server(app.show_main)
-    write_instance(wake_port)
-    log(f"单实例已就位，唤醒口 127.0.0.1:{wake_port}")
 
     app.start_hotkey()
 
     # 圆环坞的 GDI+ 栈独立预热：静默启动可能一整天都不建窗口，
     # 而热键随时可能唤坞，不能把预热挂在主窗口的 loaded 事件上。
-    threading.Thread(target=warm_ring_backend, daemon=True).start()
+    threading.Thread(target=warm_ring_backend, args=(app,), daemon=True).start()
 
-    try:
-        if args.auto_close:
-            # 仅用于自动化验证，正式使用不会走到这里
-            def _closer() -> None:
-                time.sleep(args.auto_close)
-                app.request_quit()
+    if args.auto_close:
+        # 仅用于自动化验证，正式使用不会走到这里
+        def _closer() -> None:
+            time.sleep(args.auto_close)
+            app.request_quit()
 
-            threading.Thread(target=_closer, daemon=True).start()
+        threading.Thread(target=_closer, daemon=True).start()
 
-        if args.hidden:
-            log("静默启动：主窗口延迟到第一次需要时创建")
-            app.wait_for_main_request()
-            if not app.quitting:
-                app._flash_on_load = bool(app._window_show)
-                build_main(show=app._window_show)
-
-        if not app.quitting:
-            webview.start(
-                gui="edgechromium",
-                private_mode=False,
-                storage_path=str(WEBVIEW_DATA),
-                icon=str(ICON) if ICON.exists() else None,
-            )
-    except Exception as e:
-        alert("Zen-Dock", f"窗口启动失败：\n{type(e).__name__}: {e}")
-        app.hotkey.stop()
-        app.tray.stop()
-        clear_instance()
-        kill_tree(server_proc)
-        return 1
-
-    app.hotkey.stop()
-    app.tray.stop()
-    clear_instance()
-    log("窗口已关闭" if app.main is not None else "主窗口未创建，直接退出")
-    kill_tree(server_proc)
-    log("退出")
-    return 0
+    if args.hidden:
+        log("静默启动：主窗口延迟到第一次需要时创建")
+    show = startup.wait_for_window(hidden=args.hidden)
+    if show is None:
+        return
+    load_clr()
+    build_main(show=show)
+    if not app.quitting:
+        webview.start(
+            gui="edgechromium",
+            private_mode=False,
+            storage_path=str(WEBVIEW_DATA),
+            icon=str(ICON) if ICON.exists() else None,
+        )
 
 
 if __name__ == "__main__":

@@ -28,6 +28,20 @@
 
 ## 快速开始
 
+### Windows 安装版
+
+运行 `Zen-Dock-Setup.exe`，从开始菜单打开 Zen-Dock。安装包按当前用户安装，自带面板需要的 Node.js 和 Python。系统缺少 WebView2 时，安装程序会调用微软的引导程序。
+
+配置、运行状态、日志和 WebView2 数据在 `%LOCALAPPDATA%\Zen-Dock`，升级和卸载都会保留。迁移源码版时，先退出旧版，再从开始菜单打开 **Zen-Dock CLI**。在首次打开新面板之前执行：
+
+```powershell
+zd import-config "D:\旧版目录\hub.config.json"
+```
+
+导入会保留旧文件，将配置中的相对工作目录、脚本与站点路径转换为原位置的绝对路径。目标配置已存在时，请先移走它作为备份再导入。注册的服务和脚本仍使用各自命令所需的运行环境。
+
+构建需要 Windows x64、Python 3.13 和 Inno Setup 6。安装 `packaging/requirements-build.txt` 中的构建依赖，再运行 `python packaging/build.py`，产物为 `dist\Zen-Dock-Setup.exe`。Windows CI 会构建安装包并验证覆盖安装。
+
 ### 浏览器
 
 ```bash
@@ -143,6 +157,8 @@ node index.mjs --port 7718     # 换端口（hub 端口用 --hub-port）
 
 配置在 `hub.config.json`，可以直接手改（热重载），也可以在页面上点「+ 添加」。
 
+面板和离线 CLI 用同一个写入锁协调保存。如果写入程序被强制结束，确认没有任何 Zen-Dock 进程正在保存配置后，可以删除残留的空目录 `hub.config.json.lock` 再重试。
+
 首次运行会自动从 `hub.config.example.json` 复制一份。**`hub.config.json` 不进仓库**——它含本机绝对路径，属于个人配置。模板里的路径以 `./` 开头就按项目根解析，所以跨机器也能直接用。
 
 跟坞相关的两个字段：
@@ -202,7 +218,7 @@ zd --json list | jq '.items[] | select(.runtime.status == "running") | .id'
 
 **重复启动自动开页面。** 对一个已经在跑的服务再执行 `start`（或命中接管）时，不会重启新实例；如果它有 Web 页面，会顺手打开：优先日志里抓到的真实地址（`urlFrom`），其次配置的 `url`，最后按 `port` 访问 `http://127.0.0.1:<port>/`。三者都没有就跳过，并在命令行和日志里说明。设置项 `autoOpenOnDuplicate`（默认开启）可以关掉，`zd settings autoOpenOnDuplicate=false` 或设置页里改。
 
-**接管。** hub 重启后之前跑着的服务不会丢：`hub.state.json` 记的 pid 还活着就直接接管；pid 对不上就按端口反查 `netstat -ano`，标 `external: true`。
+**接管。** hub 重启时用配置所对应的命令行核对 `hub.state.json` 里记录的进程，或用监听端口定位候选进程。新版状态还记录创建时间或启动时间，帮助识别已被复用的 PID。接管后标记 `external: true`，停止前会再次核验进程创建时间。端口未就绪时会限时探活。
 
 **编码。** 子进程输出按字节找 `\n` 再解码，UTF-8 严格解码失败自动回退 GBK——GBK 的 `.bat` 和 PowerShell 5.1 的中文输出都不乱码。Python 单独设 `PYTHONUTF8=1` + `-u` 保证实时输出。
 
@@ -272,19 +288,18 @@ docs/images/                 README 配图
 
 ```bash
 npm test        # 语法 + 日志 + 指纹匹配，不需要 hub、不需要 .venv
-npm run test:all   # 再加上需要 hub 的端到端
+npm run test:all   # 再加上隔离的端到端测试
 ```
 
-`npm test` 是 CI 跑的那一份，分四组：18 个 JS 文件 `node --check`、4 个 Python 文件
-`py_compile`（有 `.venv` 才跑）、`logs.mjs` 34 项、`dedupe.mjs` 9 项。
+`npm test` 是 CI 跑的那一份，覆盖 JS 语法、Python 语法（有 `.venv` 才跑）、日志、进程指纹和重复启动打开地址。`npm run test:all` 使用临时目录和随机回环端口，适合在自己的 hub 运行时执行。
 
 需要单独跑某一个：
 
 ```bash
-node test-scripts/smoke.mjs          # 三种 shell 冒烟（先起 hub）
+node test-scripts/smoke.mjs          # 独立 hub、配置并发和三种 shell 冒烟（Windows）
 node test-scripts/dedupe.mjs         # 命令行指纹匹配，9 项
-node test-scripts/dedupe-e2e.mjs     # 真起进程验证接管，7 项
-node test-scripts/logs.mjs           # 落盘 / 轮转 / 清空 / 非法 id，34 项
+node test-scripts/dedupe-e2e.mjs     # 真实进程验证接管、并发启停与重启
+node test-scripts/logs.mjs           # 落盘、轮转、清空与失败恢复
 
 .venv/Scripts/python.exe test-scripts/probe_ring_draw.py         # 位图 alpha
 .venv/Scripts/python.exe test-scripts/probe_ring_window.py       # Win32 链路
