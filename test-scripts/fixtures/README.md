@@ -6,7 +6,7 @@
 |---|---|---|
 | `t.py` | python | UTF-8 输出直通 |
 | `t.bat` | bat | **GBK 输出**（`chcp 936`），文件本身也是 GBK 编码 |
-| `t.ps1` | powershell | **UTF-8 BOM**，PS 5.1 没 BOM 会把中文读成乱码 |
+| `t.ps1` | powershell | **UTF-8 BOM** 源码和显式 UTF-8 输出，避免宿主代码页丢失中文 |
 
 ## 为什么 `t.bat` 里是乱码
 
