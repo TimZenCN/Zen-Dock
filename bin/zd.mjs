@@ -68,14 +68,14 @@ const COMMANDS = {
   },
   open: {
     group: '运行',
-    summary: '用配置的浏览器打开页面',
+    summary: '打开页面或直接启动文件',
     usage: 'zd open <id>',
-    detail: '走服务端 spawn，窗口形态由设置里的「打开页面的方式」决定（window / app）。',
+    detail: '走服务端 spawn，窗口形态由设置里的「打开页面的方式」决定（window / app）。文件直启条目按顺序交给 Windows 打开。',
   },
   add: {
     group: '注册',
     summary: '注册新项；不带参数进交互向导',
-    usage: 'zd add [service|script|page] <id> [选项]',
+    usage: 'zd add [service|script|page|launch] <id> [选项]',
     detail:
       '不带任何参数：逐项询问，适合手动登记。\n带参数：直接写入，适合脚本和 AI 调用。\n\n' +
       'service 选项：\n' +
@@ -94,6 +94,8 @@ const COMMANDS = {
       'page 选项：\n' +
       '  --dir <目录>         必填，静态页面目录\n' +
       '  --entry <文件>       入口，默认 index.html\n\n' +
+      'launch 选项：\n' +
+      '  --target <目标>     文件、文件夹或 shell:AppsFolder 应用入口；可重复，按顺序打开\n\n' +
       '例：\n' +
       '  zd add service relay --name "Relay" --cmd node --args "index.mjs" --port 8787\n' +
       '  zd add script deploy --name "部署" --shell powershell --path "run.ps1"\n' +
@@ -107,7 +109,8 @@ const COMMANDS = {
       '可改字段跟类型有关：\n' +
       '  service: name cmd args cwd port url enabled\n' +
       '  script:  name shell path cwd enabled\n' +
-      '  page:    name dir entry enabled\n\n' +
+      '  page:    name dir entry enabled\n' +
+      '  launch:  name target enabled（重复 --target 替换整份列表）\n\n' +
       '不给字段时只列出能改什么。正在运行的项改完要 zd restart 才生效。',
   },
   rm: {
@@ -176,6 +179,7 @@ const VALUE_FLAGS = new Set([
   'startTimeoutMs',
   'shell',
   'path',
+  'target',
   'dir',
   'entry',
   'lines',
@@ -198,6 +202,10 @@ function parseArgv(argv) {
   const flags = {};
   const positional = [];
   let passthrough = [];
+  const setFlag = (key, value) => {
+    if (key === 'target') (flags.target ??= []).push(value);
+    else flags[key] = value;
+  };
 
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -211,13 +219,13 @@ function parseArgv(argv) {
       const body = a.slice(2);
       const eq = body.indexOf('=');
       if (eq >= 0) {
-        flags[body.slice(0, eq)] = body.slice(eq + 1);
+        setFlag(body.slice(0, eq), body.slice(eq + 1));
         continue;
       }
       // 只有已知要带值的选项才吃下一个 token。未知选项一律当布尔，
       // 否则 `zd --json list` 会把 list 当成 --json 的值。
       if (VALUE_FLAGS.has(body)) {
-        flags[body] = argv[i + 1] ?? '';
+        setFlag(body, argv[i + 1] ?? '');
         i++;
       } else {
         flags[body] = true;

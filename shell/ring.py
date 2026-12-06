@@ -1245,7 +1245,8 @@ class RingDock:
                         return
                     self._err[slot.id] = "启动失败"
                 else:
-                    _http(f"/api/items/{slot.id}/run", self.port, "POST", {}, timeout=30)
+                    action = "launch" if slot.kind == "launch" else "run"
+                    _http(f"/api/items/{slot.id}/{action}", self.port, "POST", {}, timeout=30)
                     self.close(animated=True)
                     return
             except Exception as e:
@@ -1570,7 +1571,7 @@ class RingDock:
                 out.append(_round_rect(dx, dy, 5, 5, 1))
         elif kind == "service":
             out.append(_round_rect(-7, -6, 14, 12, 2))
-        elif kind == "script":
+        elif kind in ("script", "launch"):
             p = d["GraphicsPath"]()
             p.AddPolygon(_ptf([(-5, -6), (5, 0), (-5, 6)]))
             p.CloseFigure()
@@ -1745,7 +1746,7 @@ class RingDock:
                 g.DrawPath(pen, p)
             if kind == "service":
                 g.DrawLine(pen, -7.0, -2.0, 7.0, -2.0)
-            elif kind not in ("home", "script"):
+            elif kind not in ("home", "script", "launch"):
                 g.DrawLine(pen, -2.5, -3.0, 2.5, -3.0)
                 g.DrawLine(pen, -2.5, 0.5, 2.5, 0.5)
         finally:

@@ -90,6 +90,7 @@ step('日志落盘', () => runTest('logs.mjs'));
 step('服务指纹匹配', () => runTest('dedupe.mjs'));
 step('服务生命周期', () => runTest('service-lifecycle.mjs'));
 step('重复启动打开地址', () => runTest('auto-open.mjs'));
+step('Windows 文件直启', () => runTest('launch.mjs'));
 step('Web 主题', () => runTest('theme-web.mjs'));
 step('安装版配置与导入', () => runTest('installed-config.mjs'));
 step('桌面主题', () => {

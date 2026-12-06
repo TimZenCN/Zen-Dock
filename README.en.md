@@ -19,7 +19,7 @@ English | [简体中文](README.md)
 ## Features
 
 - **Zero dependencies, no build step.** No `npm install`, no bundler. `node index.mjs` and you're up.
-- **Three kinds of things, one panel.** Long-running services (with ports and health checks), one-shot scripts (PS1 / PY / BAT), and static pages.
+- **Four item types in one panel.** Long-running services, one-shot scripts, static pages, and Windows direct launch.
 - **Logs outlive the hub.** One file per service at `logs/<id>.log`, timestamped and tagged by stream, rotated at 2MB. After a crash and a restart, the output is still there.
 - **A real desktop window.** Not a browser wrapper: frameless, self-drawn title bar, tray, global hotkey, launch on login.
 - **Ring dock.** Hit `Alt+X` and eight sectors bloom around your cursor — one click to start. True per-pixel alpha, not fake transparency.
@@ -98,13 +98,14 @@ Version, author, license, environment, paths, shortcuts.
 
 Metadata comes from `package.json` (`author` / `repository` / `license`) — nothing hard-coded. The update check hits GitHub's `releases/latest` from the server and caches for 10 minutes (unauthenticated API allows 60 requests/hour).
 
-## The three item kinds
+## Item types
 
 | kind | What it is | Key fields |
 |---|---|---|
 | `service` | Long-running process with a port and health check | `cmd` `args` `cwd` `port` `url` `urlFrom` |
 | `script` | One-shot script | `shell` `path` `params` |
 | `page` | Static page or directory, served at `/s/<id>/` | `dir` `entry` |
+| `launch` | Open Windows files, folders, or app entries | `targets` |
 
 ```json
 {
@@ -153,6 +154,18 @@ The captured address goes into `runtime.url`; "Open" and `zd open` prefer it. St
 }
 ```
 
+### Direct launch on Windows
+
+Choose **直接启动文件** when adding an item in the panel. Enter one file, folder, or `shell:AppsFolder\AppId` per line. Windows receives the requests in list order and the apps can run concurrently. Relative paths are based on the config directory. This feature calls the system Shell through Windows Script Host.
+
+```powershell
+zd add launch my-tools --target 'D:\Tools\MyApp.lnk' --target 'D:\Documents'
+zd edit my-tools --target 'D:\Tools\MyApp.exe' --target 'D:\Documents'
+zd open my-tools
+```
+
+Each edit with `--target` replaces the entire ordered list.
+
 ## Configuration
 
 Everything lives in `hub.config.json`. Edit it by hand (hot reload) or use "+ Add" in the page.
@@ -180,7 +193,7 @@ zd stop <id>              stop, kills the whole process tree
 zd restart <id>
 zd run <id> [--flag val]  run a script, flags mapped from params
 zd logs <id> [-f] [-n 50] tail logs, -f follows
-zd open <id>              open with the configured browser
+zd open <id>              open a page or a direct-launch item
 zd add / zd edit / zd rm  create, edit, delete
 zd settings [key=value]   read or write settings
 zd stop-all               stop everything

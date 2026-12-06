@@ -19,7 +19,7 @@
 ## 特性
 
 - **零依赖、无构建。** 不需要 `npm install`，没有打包器，源码直交付。`node index.mjs` 就能跑。
-- **三种东西一种管法。** 常驻服务（有端口、能探活）、一次性脚本（PS1 / PY / BAT）、静态页面，同一个界面。
+- **同一个界面管理四种条目。** 常驻服务、一次性脚本、静态页面和 Windows 文件直启。
 - **日志活过重启。** 每个服务一份 `logs/<id>.log`，带时间戳和来源标记，超过 2MB 自动轮转。崩溃之后重启 hub 还能翻到当时的输出。
 - **真正的桌面窗口。** 不是浏览器套壳：无边框、自绘标题栏、托盘常驻、全局热键、开机自启。
 - **圆环坞。** 按 `Alt+X` 在鼠标周围弹出八块扇形，点一下就启动。真 per-pixel alpha，不是伪透明。
@@ -98,13 +98,14 @@ node index.mjs --port 7718     # 换端口（hub 端口用 --hub-port）
 
 元数据都从 `package.json` 读（`author` / `repository` / `license`），代码里不写死。版本检查走服务端请求 GitHub 的 `releases/latest`，结果缓存 10 分钟（未认证 API 只有 60 次/小时）。
 
-## 三种 item
+## 条目类型
 
 | kind      | 干什么                   | 关键字段                                      |
 | --------- | --------------------- | ----------------------------------------- |
 | `service` | 常驻进程，有端口、能探活、能启停      | `cmd` `args` `cwd` `port` `url` `urlFrom` |
 | `script`  | 一次性脚本，点一下跑完           | `shell` `path` `params`                   |
 | `page`    | 静态页面/目录，挂在 `/s/<id>/` | `dir` `entry`                             |
+| `launch`  | Windows 文件、文件夹或应用入口 | `targets` |
 
 ```json
 {
@@ -118,6 +119,18 @@ node index.mjs --port 7718     # 换端口（hub 端口用 --hub-port）
   "url": "http://127.0.0.1:8080/"
 }
 ```
+
+### 直接启动文件
+
+在「添加」中选择「直接启动文件」，每行填写一个文件、文件夹或 `shell:AppsFolder\应用标识`，然后点击条目的「打开」。Windows 按列表顺序收取打开请求，各应用可以同时运行。相对路径以配置文件所在目录为基准。
+
+```powershell
+zd add launch my-tools --target 'D:\Tools\MyApp.lnk' --target 'D:\Documents'
+zd edit my-tools --target 'D:\Tools\MyApp.exe' --target 'D:\Documents'
+zd open my-tools
+```
+
+配置中的 `kind` 为 `launch`，`targets` 是有序的字符串数组。编辑时传入的 `--target` 列表替换整份列表。该功能通过 Windows Script Host 调用系统 Shell。
 
 ### 地址要等服务自己说的时候
 
@@ -180,7 +193,7 @@ zd stop <id>              停止，taskkill 整棵进程树
 zd restart <id>
 zd run <id> [--参数 值]   跑脚本，参数按 params 映射
 zd logs <id> [-f] [-n 50] 看日志，-f 跟随
-zd open <id>              用设置的浏览器打开
+zd open <id>              打开页面或直启条目的目标
 zd add / zd edit / zd rm  增删改
 zd settings [key=value]   读写设置
 zd stop-all               全停
