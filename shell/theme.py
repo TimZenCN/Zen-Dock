@@ -172,7 +172,7 @@ def ensure_contrast(fg, bg, target: float = MIN_NORMAL_CONTRAST) -> str:
 
 
 def _worst_text_backdrop(mode: str, stats: dict | None) -> str:
-    if stats:
+    if stats and stats.get("available"):
         if mode == "dark":
             return stats.get("light_rgb") or stats.get("mean_rgb") or "#ffffff"
         return stats.get("dark_rgb") or stats.get("mean_rgb") or "#000000"
@@ -460,84 +460,122 @@ def _tint(base: str, tint: str, amount: float) -> str:
     return rgb_to_hex(blend_rgb(tint, base, amount))
 
 
-def ring_colors(palette: dict, stats: dict | None = None) -> dict:
+MIN_RING_EDGE_CONTRAST = 3.0
+
+# Muted, paired light and dark surface colors in sRGB.
+_RING_SURFACES = {
+    "warm": {"light": "#e6ded2", "dark": "#38312c"},
+    "rose": {"light": "#e4d5d6", "dark": "#373034"},
+    "cool": {"light": "#d8e0e1", "dark": "#30383d"},
+}
+_RING_EDGE_LIGHT = "#c6bbb1"
+_RING_EDGE_DARK = "#161415"
+
+
+def ring_colors(palette: dict, stats: dict | None = None, *, edge_regions=()) -> dict:
     """Map a hand-off palette to the native ring's drawing roles.
 
-    Sector fills are slightly translucent so the desktop shows through the
-    gaps and edges.  Foreground roles are checked against the *composited*
-    surface and lifted until normal text reaches 4.5:1.  ``fill_alpha`` is
-    raised from 0.90 if that is not enough.
+    Keep labels readable over the composited fills, including hover and
+    status tints. Draw an edge only on sectors whose local background needs it.
     """
     mode = palette.get("mode") or "dark"
-    card = palette["card"]
-    muted = palette["muted"]
-    accent = palette["accent"]
-    text = palette["text"]
-    running, error, busy = _state_colors(mode)
-    backdrop = _worst_text_backdrop(mode, stats)
+    available = stats and stats.get("available")
+    family = "warm"
+    if available and stats["hue_source"] == "sample":
+        hue = stats["hue"]
+        if 145 <= hue < 280:
+            family = "cool"
+        elif hue >= 280 or hue < 20:
+            family = "rose"
 
-    def surface_for(fill: str, alpha: float) -> str:
-        return composite_hex(fill, backdrop, alpha)
+    def sector_fills(mode: str) -> dict:
+        card = _RING_SURFACES[family][mode]
+        running, error, busy = _state_colors(mode)
+        colors = {
+            "sector": card,
+            "sector_running": _tint(card, running, 0.05),
+            "sector_busy": _tint(card, busy, 0.045),
+            "sector_err": _tint(card, error, 0.055),
+            "sector_home": _tint(card, "#88808c", 0.11),
+        }
+        shift = 0.024 if mode == "dark" else -0.024
+        return {**colors, **{f"{role}_hover": shift_lightness(color, shift) for role, color in colors.items()}}
 
-    def hover(color: str) -> str:
-        return shift_lightness(color, 0.032 if mode == "dark" else -0.03)
-
-    fills = {
-        "sector": card,
-        "sector_hover": hover(card),
-        "sector_running": _tint(card, running, 0.085 if mode == "dark" else 0.06),
-        "sector_busy": _tint(card, busy, 0.075 if mode == "dark" else 0.055),
-        "sector_err": _tint(card, error, 0.09 if mode == "dark" else 0.065),
-        "sector_home": _tint(card, accent, 0.13 if mode == "dark" else 0.09),
-    }
-    fills["sector_running_hover"] = hover(fills["sector_running"])
-    fills["sector_busy_hover"] = hover(fills["sector_busy"])
-    fills["sector_err_hover"] = hover(fills["sector_err"])
-    fills["sector_home_hover"] = hover(fills["sector_home"])
-
-    # The common alpha is the smallest that keeps the base palette text and
-    # accent readable over the worst sampled backdrop.  Most palettes settle at
-    # 0.90; a very contrasty backdrop can require more.
     fill_alpha = 1.0
-    for candidate in (0.90, 0.92, 0.94, 0.96, 0.98, 1.0):
-        effective = surface_for(card, candidate)
-        if (
-            contrast_ratio(text, effective) >= MIN_NORMAL_CONTRAST
-            and contrast_ratio(accent, effective) >= MIN_NORMAL_CONTRAST
-        ):
-            fill_alpha = candidate
-            break
+    def fill_separation(mode, fills, desktop_min, desktop_max):
+        backdrop = _worst_text_backdrop(mode, None)
+        luminances = (
+            relative_luminance(composite_hex(fill, backdrop, fill_alpha))
+            for fill in fills.values()
+        )
+        if mode == "dark":
+            return (desktop_min + 0.05) / (max(luminances) + 0.05)
+        return (min(luminances) + 0.05) / (desktop_max + 0.05)
 
-    def readable(color: str, *sector_names: str) -> str:
-        effective = (surface_for(fills[name], fill_alpha) for name in sector_names)
+    if available:
+        fill_alpha = 0.96
+        desktop_min = relative_luminance(stats["dark_rgb"])
+        desktop_max = relative_luminance(stats["light_rgb"])
+        candidates = []
+        for candidate_mode in ("dark", "light"):
+            fills = sector_fills(candidate_mode)
+            separation = fill_separation(candidate_mode, fills, desktop_min, desktop_max)
+            mean = stats["mean_rgb"]
+            primary = composite_hex(fills["sector"], mean, fill_alpha)
+            meets_target = separation >= MIN_RING_EDGE_CONTRAST
+            score = meets_target, contrast_ratio(primary, mean), candidate_mode == mode
+            candidates.append((score, candidate_mode, fills))
+        _, mode, fills = max(candidates, key=lambda candidate: candidate[0])
+    else:
+        fills = sector_fills(mode)
+
+    def sector_outline(pixels):
+        if not pixels:
+            return ()
+        samples = [relative_luminance(color) + 0.05 for color in pixels]
+        low, high = min(samples), max(samples)
+        if fill_separation(mode, fills, low - 0.05, high - 0.05) >= MIN_RING_EDGE_CONTRAST:
+            return ()
+        light = relative_luminance(_RING_EDGE_LIGHT) + 0.05
+        dark = relative_luminance(_RING_EDGE_DARK) + 0.05
+        dark_contrast, light_contrast = low / dark, light / high
+        if max(dark_contrast, light_contrast) >= MIN_RING_EDGE_CONTRAST:
+            return (_RING_EDGE_DARK if dark_contrast >= light_contrast else _RING_EDGE_LIGHT,)
+        return (_RING_EDGE_LIGHT, _RING_EDGE_DARK) if mode == "dark" else (_RING_EDGE_DARK, _RING_EDGE_LIGHT)
+
+    text, muted, accent = (
+        ("#f8f4ef", "#bfb5ab", "#d7c7d9") if mode == "dark" else ("#35312e", "#524842", "#634d64")
+    )
+    running, error, _ = _state_colors(mode)
+    if mode == "dark":
+        running, error = shift_lightness(running, 0.045), shift_lightness(error, 0.065)
+    # Protect labels even when the capture averages out small desktop details.
+    backdrop = _worst_text_backdrop(mode, None)
+    def readable(color: str, *sector_names: str, target: float = MIN_TEXT_CONTRAST) -> str:
+        effective = (composite_hex(fills[name], backdrop, fill_alpha) for name in sector_names)
         worst = max(effective, key=relative_luminance) if mode == "dark" else min(
             effective, key=relative_luminance
         )
-        return ensure_contrast(color, worst)
+        return ensure_contrast(color, worst, target)
 
     normal = ("sector", "sector_hover", "sector_busy", "sector_busy_hover")
     active = ("sector_running", "sector_running_hover")
     home = ("sector_home", "sector_home_hover")
     failed = ("sector_err", "sector_err_hover")
     normal_hover = shift_lightness(text, 0.06 if mode == "dark" else -0.06)
-    outline = None
-    if stats and stats.get("available"):
-        desktop = stats["mean_rgb"]
-        edge = composite_hex(fills["sector"], desktop, fill_alpha)
-        if stats["classification"] == "mixed" or contrast_ratio(edge, desktop) < 1.6:
-            outline = ensure_contrast(palette["line"], edge, 2.2)
     roles = {
         **fills,
+        "mode": mode,
         "text": readable(text, *normal),
         "text_hover": readable(normal_hover, *normal),
         "text_running": readable(running, *active),
         "text_home": readable(accent, *home),
         "text_err": readable(error, *failed),
-        "ico": readable(muted, *normal),
-        "ico_hover": readable(normal_hover, *normal, *active),
-        "ico_home": readable(accent, *home),
+        "ico": readable(muted, *normal, target=MIN_NORMAL_CONTRAST),
+        "ico_hover": readable(normal_hover, *normal, *active, target=MIN_NORMAL_CONTRAST),
+        "ico_home": readable(accent, *home, target=MIN_NORMAL_CONTRAST),
         "fill_alpha": fill_alpha,
-        "outline": outline,
+        "outlines": tuple(sector_outline(pixels) for pixels in edge_regions),
     }
     return roles
 
@@ -787,11 +825,12 @@ class _Win32Sampler:
                 pass
 
 
-def sample_region_pixels(rect, max_samples: int = MAX_SAMPLE_PIXELS, pixel_reader=None):
+def sample_region_pixels(rect, max_samples: int = MAX_SAMPLE_PIXELS, pixel_reader=None, *, edge_groups=None):
     """Read a bounded grid from a screen region.
 
     ``pixel_reader`` exists for tests/mocking; production leaves it unset and
-    uses GDI.  Returns ``[]`` whenever the region is unavailable.
+    uses GDI. Returns ``[]`` whenever the region is unavailable. With
+    ``edge_groups``, return one list of neighboring pixels per supplied path.
     """
     bounds = virtual_screen_rect()
     if bounds is None:
@@ -804,12 +843,31 @@ def sample_region_pixels(rect, max_samples: int = MAX_SAMPLE_PIXELS, pixel_reade
     if w <= 0 or h <= 0:
         return []
     target = bounded_sample_size(w, h, max_samples)
-    if pixel_reader is not None:
-        try:
-            return list(pixel_reader((x, y, w, h), target) or [])
-        except Exception:
-            return []
-    return _Win32Sampler.read((x, y, w, h), target)
+    reader = pixel_reader if pixel_reader is not None else _Win32Sampler.read
+    try:
+        pixels = list(reader((x, y, w, h), target) or [])
+    except Exception:
+        return []
+    if edge_groups is None or not pixels:
+        return pixels
+
+    # Select the grid cells on either side of the drawn path. Coordinates
+    # are screen-relative, so clipping on multi-monitor setups stays aligned.
+    grid_w, grid_h = target
+    groups = []
+    for points in edge_groups:
+        indices = set()
+        for px, py in points:
+            if x <= px < x + w and y <= py < y + h:
+                gx, gy = (px - x) * grid_w / w - 0.5, (py - y) * grid_h / h - 0.5
+                for column in (math.floor(gx), math.ceil(gx)):
+                    for row in (math.floor(gy), math.ceil(gy)):
+                        if 0 <= column < grid_w and 0 <= row < grid_h:
+                            index = row * grid_w + column
+                            if index < len(pixels):
+                                indices.add(index)
+        groups.append([pixels[i] for i in sorted(indices)])
+    return groups
 
 
 def palette_for_rect(

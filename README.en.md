@@ -255,7 +255,7 @@ No token, because it's local-only. For LAN access you'd add your own.
 - **The desktop shell is Windows-only in practice.** `taskkill`, `CREATE_NO_WINDOW`, `MessageBoxW` are Windows branches, and it needs the system WebView2 runtime.
 - **Long names don't fit in the ring.** Two limits: character count (CJK = 2 units, others = 1, cap 10 units = 5 CJK chars), then pixel width (~85px at 13px bold). Overflow gets an ellipsis; use `shortName` to control it.
 - **Silent start creates no main window.** WebView2 is initialized on the first request from the tray, the wake socket, or the ring's home button, which adds ~0.3–0.6s; once created, it also stays resident while hidden in the tray until the app exits.
-- **The ring gets clipped near screen edges.** The window centers on the cursor without clamping — clamping would offset the ring from the cursor. Deliberate trade-off.
+- **The ring opens into an arc near screen edges.** The closer the cursor is to the edge, the shallower the arc. Every button stays visible, including at corners.
 - **The panel dock has no exit animation on focus loss.** That path destroys the window directly from Python; calling WebView2's `evaluate_js` from a worker thread hits COM threading restrictions. JS-controlled exits (clicking a card, opening logs) do fade out. Restoring the main window from the tray fades in inside the page, not at the Win32 layer.
 - **Hotkeys are globally exclusive.** Once registered, no other app receives that combo. Change it in Settings if it collides.
 - **The tray icon may be collapsed by Windows.** New icons go into the `^` overflow by default; drag it out to pin it.

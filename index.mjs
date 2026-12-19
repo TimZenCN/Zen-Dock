@@ -65,7 +65,9 @@ const logs = new LogStore({
 const services = new ServiceManager({ config, logs });
 const scripts = new ScriptRunner({ config, logs });
 
-await services.init();
+// 恢复在后台进行；HTTP 面板不等待系统进程扫描。
+const initialization = services.init();
+initialization.catch((error) => console.error('[restore]', error));
 
 const hub = createHub({ config, services, scripts, logs, shutdown: () => shutdown('restart') });
 

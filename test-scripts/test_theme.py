@@ -184,7 +184,7 @@ class ContrastTests(unittest.TestCase):
                 palette = theme.palette_from_pixels(pixels, "ring", windows_dark)
                 stats = theme.analyze_pixels(pixels, "ring")
                 roles = theme.ring_colors(palette, stats)
-                backdrop = theme._worst_text_backdrop(palette["mode"], stats)
+                backdrop = theme._worst_text_backdrop(roles["mode"], stats)
                 alpha = roles["fill_alpha"]
                 self.assertGreaterEqual(alpha, 0.9)
                 self.assertLessEqual(alpha, 1.0)
@@ -241,26 +241,66 @@ class ContrastTests(unittest.TestCase):
                     roles = theme.ring_colors(palette, stats)
                     for text, fills in backgrounds.items():
                         for fill in fills:
-                            effective = theme.composite_hex(
-                                roles[fill], backdrop, roles["fill_alpha"]
-                            )
-                            ratio = theme.contrast_ratio(roles[text], effective)
-                            self.assertGreaterEqual(
-                                ratio, 4.5, (hue, lightness, dark, text, fill)
-                            )
+                            for underlying in ("#000000", backdrop, "#ffffff"):
+                                effective = theme.composite_hex(
+                                    roles[fill], underlying, roles["fill_alpha"]
+                                )
+                                ratio = theme.contrast_ratio(roles[text], effective)
+                                self.assertGreaterEqual(
+                                    ratio, theme.MIN_TEXT_CONTRAST,
+                                    (hue, lightness, dark, text, fill, underlying),
+                                )
 
-    def test_dark_ring_over_dark_desktop_gets_a_readable_edge(self):
-        stats = theme.analyze_pixels(NEUTRAL_DARK, "ring")
-        dark = theme.palette_from_stats(stats, "ring", windows_dark=True)
-        roles = theme.ring_colors(dark, stats)
-        edge = theme.composite_hex(roles["sector"], stats["mean_rgb"], roles["fill_alpha"])
-        self.assertIsNotNone(roles["outline"])
-        self.assertGreaterEqual(theme.contrast_ratio(roles["outline"], edge), 2.2)
-        light = theme.palette_from_stats(stats, "ring", windows_dark=False)
-        self.assertIsNone(theme.ring_colors(light, stats)["outline"])
+    def test_local_dark_patch_gets_two_tone_edge_even_when_background_reads_as_light(self):
+        stats = theme.analyze_pixels(["#eeeeee"] * 99 + ["#171b25"], "ring")
+        self.assertEqual(stats["classification"], "light")
+        palette = theme.palette_from_stats(stats, "ring", windows_dark=True)
+        roles = theme.ring_colors(palette, stats, edge_regions=[
+            ["#eeeeee"], ["#171b25"], ["#171b25", "#eeeeee"],
+        ])
+        clear, dark_patch, mixed = roles["outlines"]
+
+        self.assertEqual(clear, ())
+        self.assertEqual(len(dark_patch), 1)
+        self.assertEqual(len(mixed), 2)
+        self.assertGreaterEqual(
+            theme.contrast_ratio(*mixed),
+            theme.MIN_RING_EDGE_CONTRAST ** 2,
+        )
+        for backdrop in ("#000000", "#171b25", "#777777", "#eeeeee", "#ffffff"):
+            self.assertGreaterEqual(max(theme.contrast_ratio(color, backdrop) for color in mixed),
+                                    theme.MIN_RING_EDGE_CONTRAST)
+
+    def test_ring_uses_muted_light_and_dark_fills_based_on_background(self):
+        for backdrop, expected in (("#ffffff", "dark"), ("#121217", "light"),
+                                   ("#d8e0e1", "dark"), ("#38312c", "light")):
+            stats = theme.analyze_pixels([backdrop], "ring")
+            for windows_dark in (False, True):
+                palette = theme.palette_from_stats(stats, "ring", windows_dark)
+                roles = theme.ring_colors(palette, stats, edge_regions=[[backdrop]])
+                with self.subTest(backdrop=backdrop, windows_dark=windows_dark):
+                    self.assertEqual(roles["mode"], expected)
+                    self.assertEqual(roles["outlines"], ((),))
+                    for key, value in roles.items():
+                        if key.startswith("sector"):
+                            channels = theme.hex_to_rgb(value)
+                            self.assertLessEqual(max(channels) - min(channels), 40)
+                            effective = theme.composite_hex(value, backdrop, roles["fill_alpha"])
+                            self.assertGreaterEqual(theme.contrast_ratio(effective, backdrop),
+                                                    theme.MIN_RING_EDGE_CONTRAST)
 
 
 class SamplingTests(unittest.TestCase):
+    def test_edge_points_choose_adjacent_grid_cells_after_clipping(self):
+        pixels = ["#aaaaaa"] * 12
+        pixels[0], pixels[1], pixels[4], pixels[5] = ("#111111", "#222222", "#333333", "#444444")
+        with patch.object(theme, "virtual_screen_rect", return_value=(-4, 0, 4, 3)):
+            chosen = theme.sample_region_pixels(
+                (-6, 0, 6, 3), pixel_reader=lambda _rect, _target: pixels,
+                edge_groups=[[(-5, 1)], [(-3, 1)]],
+            )
+        self.assertEqual(chosen, [[], ["#111111", "#222222", "#333333", "#444444"]])
+
     def test_clip_rect_handles_negative_multi_monitor_coordinates(self):
         self.assertEqual(
             theme.clip_rect((-2000, -10, 800, 600), (-1920, 0, 3840, 1080)),
@@ -318,6 +358,53 @@ class SamplingTests(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "win32", "requires Win32")
 class NativeRingTests(unittest.TestCase):
+    def test_ring_and_panel_monitor_lookups_use_their_own_structures(self):
+        import ctypes
+        import desktop
+        import ring
+
+        self.assertIs(desktop.user32.GetMonitorInfoW.argtypes[1], ctypes.POINTER(desktop.MONITORINFO))
+        self.assertIs(ring._get_monitor_info.argtypes[1], ctypes.POINTER(ring.MONITORINFO))
+        self.assertEqual(len(desktop.cursor_anchor(560, 430)), 2)
+
+    def test_edge_snapshot_matches_the_expanded_layout_used_to_reveal(self):
+        import ring
+
+        dock = ring.RingDock(port=0)
+        dock._slots = [ring.Slot("home", "Home", "home", is_home=True)]
+        target = (-ring.CX, 400 - ring.CY, ring.RING_W, ring.RING_H, 1.0, 1)
+        bounds = ring.wintypes.RECT(0, 0, 1200, 800)
+        with (
+            patch.object(dock, "_target_rect", return_value=target),
+            patch.object(dock, "_monitor_bounds", return_value=bounds),
+            patch.object(dock._snapshot_wake, "wait", side_effect=lambda _: dock._destroyed.set()),
+            patch.object(ring, "build_slots", return_value=dock._slots),
+            patch.object(theme, "sample_region_pixels", return_value=[["#4060a0"]]) as sample,
+            patch.object(dock, "_load_anim"),
+            patch.object(dock, "_place") as place,
+            patch.object(dock, "_ensure_hit_region"),
+            patch.object(dock, "_render"),
+            patch.object(dock, "_focus_async"),
+            patch.object(dock, "_need_frame", return_value=False),
+            patch.object(ring.user32, "ShowWindow"),
+            patch.object(ring, "log"),
+        ):
+            dock._refresh_snapshots()
+            dock._resume()
+
+        rect, _ = place.call_args.args
+        self.assertNotEqual(rect, target[:4])
+        self.assertEqual(sample.call_args.args, (rect,))
+        self.assertEqual(sample.call_args.kwargs["max_samples"], 1024)
+        groups = list(sample.call_args.kwargs["edge_groups"])
+        self.assertEqual(len(groups), 1)
+        points = list(groups[0])
+        self.assertTrue(points)
+        x, y, w, h = rect
+        self.assertTrue(all(x <= px < x + w and y <= py < y + h for px, py in points))
+        self.assertIsNotNone(dock._arc_slots)
+        self.assertIs(dock._ring_colors, dock._palette_snapshot[3])
+
     def test_sampler_leaves_the_ring_function_signature_intact(self):
         import ctypes
         import ring
@@ -353,7 +440,7 @@ class NativeRingTests(unittest.TestCase):
             patch.object(ring, "log"),
             patch.object(ring, "build_slots", return_value=[ring.Slot("home", "Home", "home", is_home=True)]),
             patch.object(dock, "_load_anim"),
-            patch.object(theme, "sample_region_pixels", return_value=[(30, 40, 50)]),
+            patch.object(theme, "sample_region_pixels", return_value=[[(30, 40, 50)]]),
         ):
             with patch.object(dock, "_render", side_effect=RuntimeError("synthetic first-frame failure")):
                 dock.show()

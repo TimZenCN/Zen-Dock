@@ -53,6 +53,10 @@ MAX_HALF = 34.0
 # 相邻扇形之间留的角度（每块各让一半）。太大文字放不下，太小会糊成一片。
 SECTOR_GAP_DEG = 2.0
 MAX_SLOTS = 8
+EDGE_ARC_SWEEP = 18.0
+EDGE_ARC_PITCH = 96.0
+EDGE_ARC_DEPTH = 90.0
+EDGE_MAX_CURSOR_GAP = R_IN * 1.5
 HOME = "__home"
 
 # ---- 配色兜底：正常由 theme.py 按桌面区域生成；取色失败时才用这组值 ----
@@ -348,7 +352,10 @@ user32.GetDC.restype = wintypes.HDC
 user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
 user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
 user32.MonitorFromPoint.restype = wintypes.HANDLE
-user32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(MONITORINFO)]
+# desktop.py binds its own MONITORINFO to the cached windll function.
+_get_monitor_info = ctypes.WinDLL("user32").GetMonitorInfoW
+_get_monitor_info.argtypes = [wintypes.HANDLE, ctypes.POINTER(MONITORINFO)]
+_get_monitor_info.restype = wintypes.BOOL
 user32.LoadCursorW.argtypes = [wintypes.HINSTANCE, ctypes.c_void_p]
 user32.LoadCursorW.restype = wintypes.HANDLE
 
@@ -428,7 +435,169 @@ def sector_polygon(cx, cy, R, r, rc, a1, a2, steps=60):
     return pts
 
 
-def apply_hit_region(hwnd, w, h, count, scale) -> bool:
+def open_arc_layout(count, cursor_x, cursor_y, bounds, dpi):
+    """把最靠外的槽位间隙打开，沿屏幕内侧放下完整的按钮序列。"""
+    if not count:
+        return None
+    left, top, right, bottom = bounds.left, bounds.top, bounds.right, bounds.bottom
+    screen_w, screen_h = right - left, bottom - top
+    edges = (
+        (cursor_y - top, -screen_w, 180.0),
+        (bottom - 1 - cursor_y, -screen_w, 0.0),
+        (cursor_x - left, -screen_h, 90.0),
+        (right - 1 - cursor_x, -screen_h, 270.0),
+    )
+    distance, _, inward = min(edges)
+    opening = 1.0 - min(1.0, max(0.0, distance / (CX * dpi))) ** 3
+    if not opening:
+        return None
+    target = R_IN * dpi
+    min_gap, max_gap = target * 0.8, EDGE_MAX_CURSOR_GAP * dpi
+    layout, gap = _build_open_arc(count, cursor_x, cursor_y, bounds, dpi, inward, opening)
+    if min_gap <= gap <= max_gap:
+        return layout
+    # 接近两个边界时，较浅的弧提供更多可用于放置的空间。
+    for wider_opening in ((1.0 + opening) / 2.0, 1.0):
+        candidate, candidate_gap = _build_open_arc(
+            count, cursor_x, cursor_y, bounds, dpi, inward, wider_opening,
+        )
+        if min_gap <= candidate_gap <= max_gap:
+            return candidate
+        if abs(target - candidate_gap) < abs(target - gap):
+            layout, gap = candidate, candidate_gap
+    # 空间太窄时先给鼠标留出间距，再放进整条弧。
+    if _inward_room(cursor_x, cursor_y, bounds, inward) < (R_IN + EDGE_ARC_DEPTH / 2) * dpi:
+        inward = max((angle for _, _, angle in edges),
+                     key=lambda angle: _inward_room(cursor_x, cursor_y, bounds, angle))
+    candidate, candidate_gap = _build_open_arc(count, cursor_x, cursor_y, bounds, dpi, inward,
+                                               1.0, reserve_gap=True)
+    candidate_quality = candidate_gap > max_gap, abs(target - candidate_gap)
+    current_quality = gap > max_gap, abs(target - gap)
+    return candidate if candidate_quality < current_quality else layout
+
+
+def _inward_room(x, y, bounds, inward):
+    if inward == 0.0:
+        return y - bounds.top
+    if inward == 90.0:
+        return bounds.right - x
+    if inward == 180.0:
+        return bounds.bottom - y
+    return x - bounds.left
+
+
+def _build_open_arc(count, cursor_x, cursor_y, bounds, dpi, inward, opening, reserve_gap=False):
+    left, top, right, bottom = bounds.left, bounds.top, bounds.right, bounds.bottom
+    screen_w, screen_h = right - left, bottom - top
+    closed_step = 360.0 / count
+    outside = (inward + 180.0) % 360.0
+    first = math.floor(outside / closed_step + 0.5) % count
+    closed_mid = (first + (count - 1) / 2) * closed_step
+    rotation = (inward - closed_mid + 180.0) % 360.0 - 180.0
+    mid = closed_mid + rotation * opening
+
+    sweep = 360.0 + (EDGE_ARC_SWEEP - 360.0) * opening
+    length = math.tau * CONTENT_R * (1 - opening) + EDGE_ARC_PITCH * count * opening
+    radius = length / math.radians(sweep)
+    depth = (R_OUT - R_IN) * (1 - opening) + EDGE_ARC_DEPTH * opening
+    outer, inner = radius + depth / 2, radius - depth / 2
+    heading = math.radians(mid)
+    # 展开时移动圆心，让弧的内缘仍与圆环的内缘离鼠标一样远。
+    offset = R_IN - inner
+    vx, vy = offset * math.sin(heading), -offset * math.cos(heading)
+    step = sweep / count
+    closed_half = min(closed_step / 2 - SECTOR_GAP_DEG, MAX_HALF)
+    half = step * (closed_half / closed_step * (1 - opening) + 0.46 * opening)
+
+    slots = [None] * count
+    for offset in range(count):
+        angle = mid + (offset - (count - 1) / 2) * step
+        outline = sector_polygon(vx, vy, outer, inner, RC, angle - half, angle + half)
+        anchor = vx + radius * math.sin(math.radians(angle)), vy - radius * math.cos(math.radians(angle))
+        slots[(first + offset) % count] = outline, anchor
+
+    # 一次平移整条弧，拐角处也让全部按钮和文字落在同一显示器内。
+    min_x = min(min(min(x for x, _ in points), ax - 44) for points, (ax, _) in slots) - 3
+    max_x = max(max(max(x for x, _ in points), ax + 44) for points, (ax, _) in slots) + 3
+    min_y = min(min(min(y for _, y in points), ay - 26) for points, (_, ay) in slots) - 3
+    max_y = max(max(max(y for _, y in points), ay + 26) for points, (_, ay) in slots) + 3
+    span_x, span_y = max_x - min_x, max_y - min_y
+    scale = min(dpi, screen_w / span_x, screen_h / span_y)
+    if reserve_gap:
+        room = _inward_room(cursor_x, cursor_y, bounds, inward)
+        gap = min(R_IN * dpi, room * 0.7)
+        normal_span = span_x if inward in (90.0, 270.0) else span_y
+        scale = min(scale, (room - gap) / normal_span)
+    w, h = min(screen_w, math.ceil(span_x * scale)), min(screen_h, math.ceil(span_y * scale))
+    slots = tuple((tuple((px - min_x, py - min_y) for px, py in points), (ax - min_x, ay - min_y))
+                  for points, (ax, ay) in slots)
+    x, y = cursor_x + min_x * scale, cursor_y + min_y * scale
+    if reserve_gap:
+        if inward == 0.0:
+            y = cursor_y - gap - h
+        elif inward == 90.0:
+            x = cursor_x + gap
+        elif inward == 180.0:
+            y = cursor_y + gap
+        else:
+            x = cursor_x - gap - w
+    x, y, gap = _place_arc(slots, cursor_x, cursor_y, bounds, w, h, scale, dpi, x, y)
+    return ((x, y, w, h), scale, slots), gap
+
+
+def _nearest_arc_point(slots, x, y):
+    """返回鼠标到轮廓的有符号距离，以及轮廓上最近的点。"""
+    best_distance = math.inf
+    nearest_x = nearest_y = 0.0
+    inside = False
+    for points, _ in slots:
+        ax, ay = points[-1]
+        inside_slot = False
+        for bx, by in points:
+            dx, dy = bx - ax, by - ay
+            length_sq = dx * dx + dy * dy
+            if length_sq:
+                t = min(1.0, max(0.0, ((x - ax) * dx + (y - ay) * dy) / length_sq))
+                px, py = ax + t * dx, ay + t * dy
+                distance = (x - px) ** 2 + (y - py) ** 2
+                if distance < best_distance:
+                    best_distance, nearest_x, nearest_y = distance, px, py
+                if (ay > y) != (by > y) and x < ax + (y - ay) * dx / dy:
+                    inside_slot = not inside_slot
+            ax, ay = bx, by
+        inside = inside or inside_slot
+    distance = math.sqrt(best_distance)
+    return (-distance if inside else distance), nearest_x, nearest_y
+
+
+def _place_arc(slots, cursor_x, cursor_y, bounds, w, h, scale, dpi, x, y):
+    def clamped(left, top):
+        return (min(max(bounds.left, round(left)), bounds.right - w),
+                min(max(bounds.top, round(top)), bounds.bottom - h))
+
+    def measure(left, top):
+        distance, px, py = _nearest_arc_point(slots, (cursor_x - left) / scale, (cursor_y - top) / scale)
+        return distance * scale, left + px * scale - cursor_x, top + py * scale - cursor_y
+
+    target = R_IN * dpi
+    x, y = clamped(x, y)
+    gap, dx, dy = measure(x, y)
+    for _ in range(6):
+        difference = target - gap
+        if abs(difference) <= 1.0 or abs(gap) < 0.001:
+            break
+        correction = difference / gap
+        next_x, next_y = clamped(x + dx * correction, y + dy * correction)
+        if (next_x, next_y) == (x, y):
+            break
+        next_gap, next_dx, next_dy = measure(next_x, next_y)
+        if abs(target - next_gap) >= abs(difference):
+            break
+        x, y, gap, dx, dy = next_x, next_y, next_gap, next_dx, next_dy
+    return x, y, gap
+
+
+def apply_hit_region(hwnd, w, h, count, scale, arc_slots=None) -> bool:
     """把窗口的**鼠标命中区域**裁成 N 块扇形的并集。
 
     注意这只影响鼠标，不影响绘制 —— 绘制完全由分层窗口的 alpha 决定。
@@ -446,8 +615,11 @@ def apply_hit_region(hwnd, w, h, count, scale) -> bool:
     total = None
     try:
         for i in range(count):
-            mid = i * step
-            pts = sector_polygon(cx, cy, R, r, rc, mid - half, mid + half)
+            if arc_slots is None:
+                mid = i * step
+                pts = sector_polygon(cx, cy, R, r, rc, mid - half, mid + half)
+            else:
+                pts = [(x * scale, y * scale) for x, y in arc_slots[i][0]]
             n = len(pts)
             arr = (wintypes.POINT * n)()
             for j, (x, y) in enumerate(pts):
@@ -463,8 +635,10 @@ def apply_hit_region(hwnd, w, h, count, scale) -> bool:
         if total is None:
             log("扇形区域创建失败")
             return False
-        user32.SetWindowRgn(hwnd, total, True)
-        return True
+        if user32.SetWindowRgn(hwnd, total, True):
+            return True
+        gdi32.DeleteObject(total)
+        return False
     except Exception as e:
         log(f"设置命中区域出错：{type(e).__name__}: {e}")
         return False
@@ -722,8 +896,9 @@ class RingDock:
     # Windows can call a class procedure until the class is unregistered.
     _registered_callbacks = {}
 
-    def __init__(self, port: int, on_home=None, on_logs=None, on_closed=None):
+    def __init__(self, port: int, on_home=None, on_logs=None, on_closed=None, *, hub_ready=None):
         self.port = port
+        self._hub_ready = hub_ready
         self.on_home = on_home
         self.on_logs = on_logs
         self.on_closed = on_closed
@@ -742,6 +917,8 @@ class RingDock:
         self._request_time = 0.0
         self._first_frame_ms = 0.0
         self._hit_region = None
+        self._arc_slots = None
+        self._arc_paths = {}
         self._class_name = f"ZenDockRing_{id(self):x}"
         self._class_hinstance = None
         self._slots = []
@@ -789,6 +966,7 @@ class RingDock:
 
         # 自适应配色：每次从隐藏进入可见时算一次，动画期间只读缓存。
         self._palette = None
+        self._fallback_ring_colors = theme.ring_colors(theme.fallback_palette("ring"))
         self._ring_colors = None
         # Before adaptive colors are sampled, preserve the opaque fill used by
         # offscreen render probes. The real reveal replaces this with palette alpha.
@@ -894,8 +1072,9 @@ class RingDock:
         t_start = time.perf_counter()
         self._slots = self._slot_snapshot or build_slots(self.port, offline=True)
         self._count = len(self._slots)
+        self._reset_arc_layout()
 
-        x, y, w, h, scale = self._target_rect()
+        x, y, w, h, scale, _ = self._target_rect()
         self._scale = scale
         self._w, self._h = w, h
         self._x, self._y = x, y
@@ -944,7 +1123,7 @@ class RingDock:
         log(f"隐藏圆环预热完成 {(time.perf_counter() - t_start) * 1000:.0f}ms")
 
     def _ensure_hit_region(self) -> None:
-        key = self._w, self._h, self._count, self._scale
+        key = self._w, self._h, self._count, self._scale, self._arc_slots
         if key != self._hit_region and apply_hit_region(self.hwnd, *key):
             self._hit_region = key
 
@@ -961,9 +1140,8 @@ class RingDock:
         w = max(1, int(round(RING_W * scale)))
         h = max(1, int(round(RING_H * scale)))
         if self.pos_override:
-            return self.pos_override[0], self.pos_override[1], w, h, scale
-        # 故意不 clamp：圆心必须和鼠标重合，贴边时宁可让窗口超出屏幕
-        return pt.x - w // 2, pt.y - h // 2, w, h, scale
+            return self.pos_override[0], self.pos_override[1], w, h, scale, None
+        return pt.x - w // 2, pt.y - h // 2, w, h, scale, mon
 
     def _load_anim(self) -> None:
         """从配置读全局动效设置。设置页改完，下次唤出就生效。
@@ -1005,23 +1183,63 @@ class RingDock:
 
     @staticmethod
     def _nearby_rect(a, b) -> bool:
-        return a[2:] == b[2:] and abs(a[0] - b[0]) <= a[2] / 6 and abs(a[1] - b[1]) <= a[3] / 6
+        return a[2:] == b[2:] and abs(a[0] - b[0]) <= a[2] / 12 and abs(a[1] - b[1]) <= a[3] / 12
+
+    def _layout_for_target(self, target, count):
+        x, y, w, h, scale, mon = target
+        bounds = self._monitor_bounds(mon)
+        if bounds is not None:
+            layout = open_arc_layout(count, x + w // 2, y + h // 2, bounds, scale)
+            if layout is not None:
+                return layout
+        return (x, y, w, h), scale, None
+
+    @staticmethod
+    def _palette_edge_groups(rect, scale, arc_slots, count):
+        x, y, _, _ = rect
+        if arc_slots is None:
+            step = 360.0 / max(1, count)
+            half = min(step / 2 - SECTOR_GAP_DEG, MAX_HALF)
+            outlines = (
+                sector_polygon(CX, CY, R_OUT, R_IN, RC, i * step - half, i * step + half, steps=24)
+                for i in range(count)
+            )
+        else:
+            outlines = (points[::3] for points, _ in arc_slots)
+        def edge_points(outline):
+            ax, ay = outline[-1]
+            for bx, by in outline:
+                dx, dy = bx - ax, by - ay
+                steps = max(1, math.ceil(math.hypot(dx, dy) * scale / 8))
+                for step in range(steps):
+                    yield x + (ax + dx * step / steps) * scale, y + (ay + dy * step / steps) * scale
+                ax, ay = bx, by
+
+        return (edge_points(outline) for outline in outlines)
 
     def _refresh_snapshots(self) -> None:
         next_state = 0.0
+        last_target = None
         while not self._destroyed.is_set():
             if not self._shown:
                 generation = self._reveal_generation
                 now = time.perf_counter()
                 try:
-                    rect = self._target_rect()[:4]
+                    slots = self._slot_snapshot or self._slots
+                    target = self._target_rect(), len(slots)
+                    if target != last_target:
+                        rect, scale, arc_slots = self._layout_for_target(*target)
+                        last_target = target
                     snapshot = self._palette_snapshot
-                    if not snapshot or not self._nearby_rect(rect, snapshot[0]) or now - snapshot[1] >= PALETTE_REFRESH_S:
-                        pixels = theme.sample_region_pixels(rect, max_samples=1024)
+                    if (not snapshot or len(snapshot[3]["outlines"]) != len(slots)
+                            or not self._nearby_rect(rect, snapshot[0]) or now - snapshot[1] >= PALETTE_REFRESH_S):
+                        points = self._palette_edge_groups(rect, scale, arc_slots, len(slots))
+                        regions = theme.sample_region_pixels(rect, max_samples=1024, edge_groups=points)
+                        regions = regions or ((),) * len(slots)
                         if not self._shown and self._reveal_generation == generation:
-                            stats = theme.analyze_pixels(pixels, "ring")
+                            stats = theme.analyze_pixels((color for region in regions for color in region), "ring")
                             palette = theme.palette_from_stats(stats, "ring", theme.windows_apps_dark())
-                            colors = theme.ring_colors(palette, stats)
+                            colors = theme.ring_colors(palette, stats, edge_regions=regions)
                             if not self._shown and self._reveal_generation == generation:
                                 self._palette_snapshot = rect, now, palette, colors
                 except Exception as e:
@@ -1029,28 +1247,30 @@ class RingDock:
                 if now >= next_state and not self._shown and self._reveal_generation == generation:
                     next_state = now + STATE_REFRESH_S
                     try:
-                        self._slot_snapshot = build_slots(self.port)
+                        offline = self._hub_ready is not None and not self._hub_ready.is_set()
+                        self._slot_snapshot = build_slots(self.port, offline=offline)
                     except (AttributeError, TypeError, ValueError) as e:
                         log(f"圆环预取条目失败：{type(e).__name__}: {e}")
             self._snapshot_wake.wait(SNAPSHOT_POLL_S)
             self._snapshot_wake.clear()
 
-    def _use_cached_palette(self) -> None:
+    def _use_cached_palette(self, rect=None) -> None:
         snapshot = self._palette_snapshot
-        rect = self._x, self._y, self._w, self._h
-        if snapshot and self._nearby_rect(rect, snapshot[0]) and time.perf_counter() - snapshot[1] <= PALETTE_REFRESH_S + 1:
+        if rect is None:
+            rect = self._x, self._y, self._w, self._h
+        if (snapshot and len(snapshot[3]["outlines"]) == self._count and self._nearby_rect(rect, snapshot[0])
+                and time.perf_counter() - snapshot[1] <= PALETTE_REFRESH_S + 1):
             _, _, palette, colors = snapshot
         else:
-            palette, colors = None, None
+            palette, colors = None, self._fallback_ring_colors
         if colors != self._ring_colors:
             self._brushes.clear()
             self._pens.clear()
         self._palette, self._ring_colors = palette, colors
         self._fill_alpha = float(colors.get("fill_alpha", 0.9)) if colors else 1.0
 
-    def _place(self) -> None:
-        """把窗口挪到当前鼠标位置，尺寸和 DPI 跟着变。"""
-        x, y, w, h, scale = self._target_rect()
+    def _place(self, rect, scale) -> None:
+        x, y, w, h = rect
         if (x, y, w, h, scale) != (self._x, self._y, self._w, self._h, self._scale):
             self._x, self._y, self._w, self._h, self._scale = x, y, w, h, scale
             user32.SetWindowPos(self.hwnd, 0, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE)
@@ -1069,12 +1289,12 @@ class RingDock:
         except Exception:
             return 1.0
 
-    def _work_area(self, mon):
+    def _monitor_bounds(self, mon):
         mi = MONITORINFO()
         mi.cbSize = ctypes.sizeof(MONITORINFO)
-        if user32.GetMonitorInfoW(mon, ctypes.byref(mi)):
-            return mi.rcWork
-        return wintypes.RECT(0, 0, user32.GetSystemMetrics(0), user32.GetSystemMetrics(1))
+        if mon and _get_monitor_info(mon, ctypes.byref(mi)):
+            return mi.rcMonitor
+        return None
 
     def _loop(self) -> None:
         """消息循环 + 时间驱动的帧循环。
@@ -1164,9 +1384,11 @@ class RingDock:
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
     def _hit(self, lparam):
-        """客户区坐标 → 第几块。区域已经限制了鼠标范围，这里只算角度。"""
+        """客户区坐标 → 槽位编号。"""
         x = ctypes.c_short(lparam & 0xFFFF).value / self._scale
         y = ctypes.c_short((lparam >> 16) & 0xFFFF).value / self._scale
+        if self._arc_slots is not None:
+            return next((i for i in range(self._count) if self._sector_path(i).IsVisible(x, y)), -1)
         dx = x - CX
         dy = y - CY
         r = math.hypot(dx, dy)
@@ -1237,6 +1459,11 @@ class RingDock:
 
         def work():
             try:
+                # 只有后台工作线程等待身份校验，绝不重发已经提交的操作。
+                if self._hub_ready is not None and not self._hub_ready.wait(30):
+                    raise TimeoutError("等待服务就绪超时")
+                if self._destroyed.is_set():
+                    return
                 if slot.kind == "service":
                     r = _http(f"/api/items/{slot.id}/start", self.port, "POST", {}, timeout=30)
                     rt = (r or {}).get("runtime") or {}
@@ -1386,11 +1613,13 @@ class RingDock:
         """用后台准备好的数据和颜色绘制第一个可见帧。"""
         try:
             self._reveal_generation += 1
-            self._place()
-            self._use_cached_palette()
             self._load_anim()
             self._slots = self._slot_snapshot or self._slots
             self._count = len(self._slots)
+            self._reset_arc_layout()
+            rect, scale, self._arc_slots = self._layout_for_target(self._target_rect(), self._count)
+            self._place(rect, scale)
+            self._use_cached_palette(rect)
             self._hover = -1
             self._hover_t = [0.0] * self._count
             self._err.clear()
@@ -1413,7 +1642,7 @@ class RingDock:
             if self._need_frame():
                 self._ensure_hires()
             self._focus_async()
-            palette_mode = self._palette['mode'] if self._palette else '安全配色'
+            palette_mode = self._ring_colors["mode"] if self._palette else '安全配色'
             log(f"唤出请求到可见首帧 {self._first_frame_ms:.0f}ms（{palette_mode}）")
         except Exception as e:
             import traceback
@@ -1518,8 +1747,21 @@ class RingDock:
 
     # ---- 缓存 ----
 
+    def _reset_arc_layout(self) -> None:
+        self._arc_slots = None
+        for path in self._arc_paths.values():
+            path.Dispose()
+        self._arc_paths.clear()
+
     def _sector_path(self, idx: int):
         d = _load_gdip()
+        if self._arc_slots is not None:
+            path = self._arc_paths.get(idx)
+            if path is None:
+                path = d["GraphicsPath"]()
+                path.AddPolygon(_ptf(self._arc_slots[idx][0]))
+                self._arc_paths[idx] = path
+            return path
         key = (idx, self._count)
         p = self._paths.get(key)
         if p is None:
@@ -1715,18 +1957,27 @@ class RingDock:
 
         state = g.Save()
         try:
-            g.TranslateTransform(CX, CY)
+            if self._arc_slots is None:
+                pivot_x, pivot_y = CX, CY
+            else:
+                pivot_x, pivot_y = self._arc_slots[idx][1]
+                # 展开时保留错峰和回弹，回弹幅度适应按钮间的间隙。
+                if s > 1.0:
+                    s = 1.0 + (s - 1.0) * 0.4
+            g.TranslateTransform(pivot_x, pivot_y)
             g.ScaleTransform(s, s)
-            g.TranslateTransform(-CX, -CY)
+            g.TranslateTransform(-pivot_x, -pivot_y)
             g.FillPath(brush, path)
-            outline = (self._ring_colors or {}).get("outline")
-            if outline:
-                g.DrawPath(self._pen(outline, 0.8), path)
+            outlines = (self._ring_colors or {}).get("outlines")
+            if outlines:
+                for color, width in zip(outlines[idx], (2.0, 1.1)):
+                    g.DrawPath(self._pen(color, width), path)
 
-            pos = (
-                CX + CONTENT_R * math.sin(math.radians(mid)),
-                CY - CONTENT_R * math.cos(math.radians(mid)),
-            )
+            if self._arc_slots is None:
+                pos = (CX + CONTENT_R * math.sin(math.radians(mid)),
+                       CY - CONTENT_R * math.cos(math.radians(mid)))
+            else:
+                pos = self._arc_slots[idx][1]
             g.TranslateTransform(pos[0], pos[1])
 
             self._draw_icon(g, slot, ht)
@@ -1929,6 +2180,7 @@ class RingDock:
         # 兜底：窗口线程异常退出时也要把 timeBeginPeriod 还回去，
         # 否则 1ms 精度会残留到整个进程结束，影响系统功耗。
         self._release_hires()
+        self._reset_arc_layout()
         self._free_surface()
         try:
             if self._font_obj is not None:

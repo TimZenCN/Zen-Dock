@@ -54,6 +54,30 @@ async function fixture(t, configured = item, saved = null) {
   return { services, processes, live, spawned, stopped, logs, clock, stateFile };
 }
 
+test('cold login skips process enumeration when no configured port is listening', async (t) => {
+  const { services, processes } = await fixture(t, portItem);
+  processes.listProcesses = async () => assert.fail('unnecessary process scan');
+  await services.init();
+  assert.equal(services.hasActive(portItem.id), false);
+});
+
+test('start during restore waits for process ownership without spawning a duplicate', async (t) => {
+  const { services, live, processes, spawned } = await fixture(t, item, { [item.id]: external });
+  live.set(external.pid, external);
+  let resume;
+  const scan = new Promise(resolve => { resume = resolve; });
+  processes.listProcesses = () => scan;
+  const restore = services.init();
+  assert.equal(services.init(), restore);
+  const start = services.start(item);
+  assert.equal(services.operations.size, 0);
+  resume([external]);
+  await restore;
+  await start;
+  assert.equal(services.get(item.id).pid, external.pid);
+  assert.equal(spawned.length, 0);
+});
+
 test('restoring a saved PID rejects a newer process with the same command', async (t) => {
   const { services, live, stateFile } = await fixture(t, item, { [item.id]: external });
   live.set(external.pid, { ...external, createdAt: 5000 });

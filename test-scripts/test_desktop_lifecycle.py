@@ -147,6 +147,26 @@ class DesktopInstanceTests(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "win32", "desktop module requires Win32")
 class DesktopStartupIntegrationTests(unittest.TestCase):
+    def test_hotkey_and_ring_do_not_wait_for_hub(self):
+        import desktop
+        startup = MainWindowStartup()
+        args = SimpleNamespace(port=1, host="127.0.0.1", hidden=True, auto_close=0)
+        warmed = threading.Event()
+        def check_hub(port):
+            register.assert_called_once()
+            self.assertTrue(warmed.wait(2))
+            return {"ok": True}
+        with (
+            patch.object(desktop.App, "start_hotkey") as register,
+            patch.object(desktop, "warm_ring_backend", side_effect=lambda app: warmed.set()),
+            patch.object(desktop, "port_open", return_value=True),
+            patch.object(desktop, "hub_health", side_effect=check_hub),
+            patch.object(desktop, "run_webview") as view,
+            patch.object(desktop, "alert"),
+        ):
+            self.assertEqual(desktop.run_desktop(args, startup), 0)
+            self.assertTrue(view.call_args.args[1].hub_ready.is_set())
+
     def test_first_webview_is_created_on_caller_thread_and_drains_late_wake(self):
         import desktop
 

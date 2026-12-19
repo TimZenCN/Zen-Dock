@@ -6,10 +6,10 @@
     .venv\\Scripts\\pythonw.exe shell\\desktop.py --hidden      # 静默进托盘（开机自启用）
 
 行为：
-1. 核对本机 Zen-Dock hub 的身份，复用同一配置的实例。
+1. 注册全局热键，预热圆环，同时核对本机 Zen-Dock hub 的身份。
 2. 端口空闲时拉起 `node index.mjs --no-open`，等待健康检查就绪。
 3. 开主窗口（--hidden 时进托盘，窗口和 WebView2 留到第一次真正需要再建）。
-4. 注册全局热键，按下时在鼠标附近弹出拓展坞。
+4. 后端就绪前可唤出圆环，执行请求等身份确认后再发送。
 5. 窗口关掉之后，只清理自己拉起来的那个 node 进程。
 
 为什么显式指定 storage_path：pywebview 默认 private_mode=True，用临时目录做
@@ -526,6 +526,7 @@ class App:
         self.port = port
         self.host = host
         self.startup = startup
+        self.hub_ready = threading.Event()
         self.main = None
         self.dock = None      # 面板形态的 pywebview 窗口
         self.ring = None      # 圆环形态的分层窗口（shell/ring.py）
@@ -1075,6 +1076,7 @@ class App:
             if self.ring is None and not self.quitting:
                 self.ring = RingDock(
                     port=self.port,
+                    hub_ready=self.hub_ready,
                     on_home=self._dock_home,
                     on_logs=self._dock_logs,
                     on_closed=self._dock_ring_closed,
@@ -1327,8 +1329,9 @@ def warm_ring_backend(app: App) -> None:
 
 
 def main() -> int:
-    if FROZEN:
+    if FROZEN or "ZEN_DOCK_DATA_DIR" in os.environ:
         os.environ["ZEN_DOCK_DATA_DIR"] = str(DATA_ROOT)
+    if FROZEN:
         os.environ["ZEN_DOCK_DESKTOP_EXE"] = str(Path(sys.executable).resolve())
     SHELL_DATA.mkdir(parents=True, exist_ok=True)
     setup_logging()
@@ -1371,19 +1374,22 @@ def run_desktop(args: argparse.Namespace, startup: MainWindowStartup) -> int:
     server_proc = None
     app = None
     try:
-        import webview
+        app = App(args.port, args.host, startup)
+        # 先接收热键。圆环读取本地配置，主窗口请求由 startup 暂存。
+        app.start_hotkey()
+        threading.Thread(target=warm_ring_backend, args=(app,), daemon=True).start()
 
-        if hub_health(args.port):
+        if port_open(args.port, timeout=0.1):
+            if not hub_health(args.port):
+                raise RuntimeError(f"端口 {args.port} 已被其他实例或程序占用，请换用其他端口。")
             log(f"复用端口 {args.port} 上的 Zen-Dock hub")
-        elif port_open(args.port):
-            raise RuntimeError(f"端口 {args.port} 已被其他实例或程序占用，请换用其他端口。")
         else:
             server_proc = start_server(args.port)
             if server_proc is None and not hub_health(args.port):
                 raise RuntimeError(f"无法启动端口 {args.port} 的 hub。\n日志：{SERVER_LOG}")
 
-        app = App(args.port, args.host, startup)
-        run_webview(args, app, webview)
+        app.hub_ready.set()
+        run_webview(args, app)
         log("窗口已关闭" if app.main is not None else "主窗口未创建，直接退出")
         return 0
     except Exception as e:
@@ -1391,10 +1397,12 @@ def run_desktop(args: argparse.Namespace, startup: MainWindowStartup) -> int:
         alert("Zen-Dock", f"窗口启动失败：\n{type(e).__name__}: {e}")
         return 1
     finally:
-        startup.request_quit()
         if app is not None:
+            app.request_quit()
             app.hotkey.stop()
             app.tray.stop()
+        else:
+            startup.request_quit()
         if server_proc is not None and server_proc.poll() is None:
             try:
                 with external_dll_search():
@@ -1417,7 +1425,7 @@ def run_desktop(args: argparse.Namespace, startup: MainWindowStartup) -> int:
                 kill_tree(server_proc)
 
 
-def run_webview(args: argparse.Namespace, app: App, webview) -> None:
+def run_webview(args: argparse.Namespace, app: App, webview=None) -> None:
     startup = app.startup
 
     def build_main(show: bool) -> None:
@@ -1495,12 +1503,6 @@ def run_webview(args: argparse.Namespace, app: App, webview) -> None:
     if args.hidden:
         app.tray.ensure(app)  # 没有托盘就没人能把窗口叫出来
 
-    app.start_hotkey()
-
-    # 圆环坞的 GDI+ 栈独立预热：静默启动可能一整天都不建窗口，
-    # 而热键随时可能唤坞，不能把预热挂在主窗口的 loaded 事件上。
-    threading.Thread(target=warm_ring_backend, args=(app,), daemon=True).start()
-
     if args.auto_close:
         # 仅用于自动化验证，正式使用不会走到这里
         def _closer() -> None:
@@ -1514,6 +1516,8 @@ def run_webview(args: argparse.Namespace, app: App, webview) -> None:
     show = startup.wait_for_window(hidden=args.hidden)
     if show is None:
         return
+    if webview is None:
+        import webview
     load_clr()
     build_main(show=show)
     if not app.quitting:

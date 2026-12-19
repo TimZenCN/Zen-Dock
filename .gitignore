@@ -9,6 +9,7 @@ hub.config.json.bak-*
 hub.config.json.tmp
 hub.config.json.*.tmp
 hub.config.json.lock/
+/local-launchers/
 .hub-stop-*
 
 # 静态页面：只保留 demo，其余是个人内容
