@@ -8,7 +8,7 @@
 行为：
 1. 注册全局热键，预热圆环，同时核对本机 Zen-Dock hub 的身份。
 2. 端口空闲时拉起 `node index.mjs --no-open`，等待健康检查就绪。
-3. 开主窗口（--hidden 时进托盘，窗口和 WebView2 留到第一次真正需要再建）。
+3. 打开主页；--hidden 时先进入托盘，空闲时预加载隐藏主页。
 4. 后端就绪前可唤出圆环，执行请求等身份确认后再发送。
 5. 窗口关掉之后，只清理自己拉起来的那个 node 进程。
 
@@ -54,6 +54,8 @@ IS_WIN = os.name == "nt"
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if IS_WIN else 0
 
 DOCK_W, DOCK_H = 560, 430      # 面板形态
+# 和 lib/panel-ui.js 的 --graphite 同步，WebView2 首帧之前也使用页面底色。
+GRAPHITE_BG = "#191a1e"
 # 圆环形态的窗口、几何、配色全部在 ring.py 里 —— 它自己开分层窗口自绘，
 # 不走 pywebview。这里不再保留 RING_* 常量，免得两份几何各改一半。
 MAIN_TITLE = "Zen-Dock"
@@ -61,6 +63,11 @@ DOCK_TITLE = "Zen-Dock 快速启动"
 SW_RESTORE = 9
 SW_MINIMIZE = 6
 SW_HIDE = 0
+HOME_PRELOAD_DELAY = 1.0  # 先让托盘、热键和圆环就绪，显式打开会提前结束等待。
+GWL_EXSTYLE = -20
+WS_EX_NOACTIVATE = 0x08000000
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_APPWINDOW = 0x00040000
 
 # 无边框窗口的缩放方向。值用的是系统的 HTxxx 命中码，现在只当方向白名单使
 # （真正算新矩形的是 App.resize_to，因为系统拖边循环在 WebView2 上收不到
@@ -89,6 +96,9 @@ user32.IsIconic.argtypes = [wintypes.HWND]
 user32.IsIconic.restype = wintypes.BOOL
 user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
 user32.GetWindowRect.restype = wintypes.BOOL
+user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.LONG]
+user32.EnableWindow.argtypes = [wintypes.HWND, wintypes.BOOL]
 
 
 def setup_logging() -> None:
@@ -547,12 +557,13 @@ class App:
 
         # 每块 UI 的调色板独立；采样只在「从隐藏/新建进入可见」时发生一次。
         self._theme_palettes = {
-            "main": theme.fallback_palette("main"),
-            "dock": theme.fallback_palette("dock"),
+            surface: {**theme.fallback_palette(surface), "bg": GRAPHITE_BG}
+            for surface in ("main", "dock")
         }
         self._main_palette = None
         self._dock_palette = None
         self._main_visible = False
+        self._main_show_lock = threading.Lock()
         self._dock_ready = False
 
     @property
@@ -792,6 +803,7 @@ class App:
         except Exception as e:
             log(f"取色失败，用安全配色[{surface}]：{type(e).__name__}: {e}")
             palette = theme.fallback_palette(surface, theme.windows_apps_dark())
+        palette["bg"] = GRAPHITE_BG
         self._theme_palettes[surface] = palette
         return palette
 
@@ -802,7 +814,7 @@ class App:
             surface = "main"
         palette = self._theme_palettes.get(surface)
         if palette is None:
-            palette = theme.fallback_palette(surface)
+            palette = {**theme.fallback_palette(surface), "bg": GRAPHITE_BG}
             self._theme_palettes[surface] = palette
         return dict(palette)
 
@@ -913,6 +925,11 @@ class App:
         self.startup.request_show()
 
     def _show_main_ready(self) -> None:
+        # 托盘与单实例唤醒可能同时到达；取色和显示组成一次可见性切换。
+        with self._main_show_lock:
+            self._reveal_main()
+
+    def _reveal_main(self) -> None:
         if self.quitting:
             return
         # 只在新一轮「隐藏/最小化 → 可见」时重新取色。窗口已经在前台时
@@ -936,9 +953,8 @@ class App:
         # 兜底：--hidden 启动的窗口、或者被外部 SW_HIDE 过的窗口，
         # pywebview 的 show()/restore() 不一定真能把它弄出来（WinForms 那边
         # 认为 Visible 还是 true，就不动作）。直接走 Win32 再来一遍。
-        hits = find_windows(MAIN_TITLE)
-        if hits:
-            hwnd = hits[0]
+        hwnd = self.main_hwnd()
+        if hwnd:
             user32.ShowWindow(hwnd, SW_RESTORE)
             user32.SetForegroundWindow(hwnd)
             log("show_main: 已用 Win32 强制显示并置前")
@@ -1132,7 +1148,7 @@ class App:
         那 1.5px）露出来的都是浅灰，跨任何桌面背景都不变 —— 这就是那条
         "奇怪的底边"，也是为什么换背景色没用。
 
-        主窗口传 #0b0e14（= --bg）。底色和页面底色差 0，边缘过渡带自然消失。
+        主窗口和面板坞传 GRAPHITE_BG（= --graphite），让底色和页面一致。
 
         圆环坞不需要这一步 —— 它走的是 shell/ring.py 的分层窗口，alpha 由
         位图逐像素决定，压根没有"窗体底色"这回事。
@@ -1377,7 +1393,16 @@ def run_desktop(args: argparse.Namespace, startup: MainWindowStartup) -> int:
         app = App(args.port, args.host, startup)
         # 先接收热键。圆环读取本地配置，主窗口请求由 startup 暂存。
         app.start_hotkey()
-        threading.Thread(target=warm_ring_backend, args=(app,), daemon=True).start()
+        def warm_backends() -> None:
+            warm_ring_backend(app)
+            if not args.hidden:
+                # 只加载 Python 模块，与 Hub 身份检查并行。创建窗口仍在主线程。
+                try:
+                    import webview
+                except ImportError:
+                    pass  # 正常启动入口会报告缺少的依赖。
+
+        threading.Thread(target=warm_backends, name="zd-warm-backends", daemon=True).start()
 
         if port_open(args.port, timeout=0.1):
             if not hub_health(args.port):
@@ -1429,13 +1454,14 @@ def run_webview(args: argparse.Namespace, app: App, webview=None) -> None:
     startup = app.startup
 
     def build_main(show: bool) -> None:
-        """建主窗口（连同 WebView2）。静默启动时留到第一次需要才调。"""
+        """在主线程建主窗口，隐藏预加载时使用缓存主题。"""
         WEBVIEW_DATA.mkdir(parents=True, exist_ok=True)
         # 首次可见走之前先对「窗口将要覆盖的区域」取一次色；延迟创建的隐藏
         # 窗口先带安全配色首航，真正 show_main 时会重采样并重新套主题。
-        _, _, main_w, main_h = app._initial_main_rect()
+        rect = app._initial_main_rect()
+        _, _, main_w, main_h = rect
         palette = (
-            app._sample_palette("main", app._initial_main_rect(main_w, main_h))
+            app._sample_palette("main", rect)
             if show
             else app.get_theme_palette("main")
         )
@@ -1452,6 +1478,7 @@ def run_webview(args: argparse.Namespace, app: App, webview=None) -> None:
             min_size=(900, 600),
             background_color=palette["bg"],
             hidden=not show,
+            focus=show,
             # 主窗口也是无边框：标题栏和窗口按钮由页面自绘（panel.js 的 #titlebar），
             # 边框则内化成一圈 inset 描边，跟拓展坞的无边框风格统一。
             frameless=True,
@@ -1460,9 +1487,34 @@ def run_webview(args: argparse.Namespace, app: App, webview=None) -> None:
             js_api=app.api,
         )
 
+        hidden_styles = None
+
+        def before_show() -> None:
+            nonlocal hidden_styles
+            hwnd = app.main.native.Handle.ToInt64()
+            app._main_hwnd = hwnd
+            if not show:
+                # WinForms 实现 hidden=True 的方式是透明 Show 后立即 Hide。
+                # 禁用宿主防止子控件 Focus()，临时工具窗样式防止任务栏闪现。
+                style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+                hidden_styles = style & (WS_EX_TOOLWINDOW | WS_EX_APPWINDOW)
+                user32.EnableWindow(hwnd, False)
+                user32.SetWindowLongW(hwnd, GWL_EXSTYLE,
+                                      (style | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW)
+
         def on_ready() -> None:
+            nonlocal hidden_styles
             if app.quitting:
                 return
+            if hidden_styles is not None:
+                # 此时已完成原生 Show/Hide 循环，恢复后首次唤醒可以正常接收输入。
+                hwnd = app._main_hwnd
+                app.main.focus = True
+                style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+                flags = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_APPWINDOW
+                user32.SetWindowLongW(hwnd, GWL_EXSTYLE, (style & ~flags) | hidden_styles)
+                user32.EnableWindow(hwnd, True)
+                hidden_styles = None
             pal = app._main_palette or app.get_theme_palette("main")
             app._paint_form_backdrop(app.main, theme.hex_to_rgb(pal["bg"]))
             app.mark_page_ready()
@@ -1479,6 +1531,7 @@ def run_webview(args: argparse.Namespace, app: App, webview=None) -> None:
             startup.window_shown()
             app.destroy_main_if_requested()
 
+        app.main.events.before_show += before_show
         app.main.events.loaded += on_ready
         app.main.events.shown += on_shown
 
@@ -1498,8 +1551,7 @@ def run_webview(args: argparse.Namespace, app: App, webview=None) -> None:
 
         app.main.events.closing += on_closing
 
-    # 托盘、热键、圆环坞都不依赖主窗口；静默启动先把它们拉起来，
-    # WebView2 那一整套（含 .NET CLR）等到第一次真正要窗口时再初始化。
+    # 托盘、热键、圆环坞都不依赖主窗口。
     if args.hidden:
         app.tray.ensure(app)  # 没有托盘就没人能把窗口叫出来
 
@@ -1511,9 +1563,10 @@ def run_webview(args: argparse.Namespace, app: App, webview=None) -> None:
 
         threading.Thread(target=_closer, daemon=True).start()
 
-    if args.hidden:
-        log("静默启动：主窗口延迟到第一次需要时创建")
-    show = startup.wait_for_window(hidden=args.hidden)
+    preload_after = None
+    if args.hidden and read_settings().get("preloadHome") is not False:
+        preload_after = HOME_PRELOAD_DELAY
+    show = startup.wait_for_window(hidden=args.hidden, preload_after=preload_after)
     if show is None:
         return
     if webview is None:

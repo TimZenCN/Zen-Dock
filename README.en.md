@@ -8,7 +8,7 @@
 
 English | [简体中文](README.md)
 
-<img src="docs/images/main.png" width="880" alt="Zen-Dock main window">
+<img src="docs/images/workspace.png" width="880" alt="Zen-Dock main window">
 
 ## Requirements
 
@@ -60,7 +60,7 @@ The window is frameless; the title bar and the three window buttons are drawn by
 
 - Drag the title bar to move, double-click to maximize, 5px edge zones to resize
 - What closing does is a setting: quit, or minimize to tray
-- `--hidden` starts straight into the tray (**this is what launch-on-login registers**, so nothing pops up at boot); the main window and WebView2 are created on first open.
+- `--hidden` starts in the tray. The hidden home window preloads after one second by default. Disable this under Window settings to save background memory.
 
 **The shell is optional.** `index.mjs` stays a zero-dependency Node server — skip pywebview and use the browser. If something is already listening on the port, the window attaches to it, and closing the window **won't** kill that server.
 
@@ -76,17 +76,19 @@ Open a **new terminal** afterwards and `zd` works. `-Status` to check, `-Uninsta
 
 ### Ring dock
 
-Press `Alt+X` and it appears at the cursor. Eight sectors: Home is pinned at 12 o'clock, the rest follow the order set in Settings. Each carries an icon, a name, and a status color — green running, red failed, gray stopped.
+Press `Alt+X` to open the dock at the cursor. The house icon at 12 o’clock opens the workspace. Both layouts share up to seven ordered shortcuts. The center displays the current hotkey each time the ring opens.
 
-<img src="docs/images/ring.png" width="420" alt="Ring dock">
+<img src="docs/images/shortcut-ring.png" width="420" alt="Ring dock">
 
-Click empty space or press the hotkey again to dismiss, with a collapse animation. Entrance uses an overshoot curve; exit is its exact mirror (a brief wind-up, then collapse). Hovering a sector crossfades its color over 120ms. Frames are time-driven by the message loop rather than `WM_TIMER` — repeated invocations hold a steady 22 frames / 366ms.
+Hover over a sector to see its full name. The edge lights up and casts a soft reflection on neighboring sectors while the icons stay in place. Click empty space or press the hotkey again to dismiss the ring.
+
+The workspace opens in split view. Filter projects by type or press `Ctrl+K` to search on the left. Check status, logs and script parameters on the right. In General settings, choose split, grid or list view and adjust motion and click sounds independently.
 
 ### Settings
 
 Five groups on the left: General / Window / Dock / System / About. **Animation** lives under General: mode (full / reduced / off) and a tempo slider (100–800ms). The tempo is a global baseline — both the ring's bloom duration and the multiplier for every UI transition — with live preview while dragging. If the OS requests reduced motion, "full" automatically degrades to "reduced".
 
-<img src="docs/images/settings.png" width="720" alt="Settings">
+<img src="docs/images/settings.png" width="720" alt="General settings">
 
 <img src="docs/images/motion.png" width="720" alt="Animation settings">
 
@@ -181,7 +183,24 @@ Dock-related settings:
 "dockItems": ["api", "web", "build", "deploy", "backup", "notes"]
 ```
 
-`dockItems: null` means "never configured" and auto-fills the first 7 enabled items; an explicit `[]` means "none". Add `shortName` to an item to control the label inside the ring.
+`dockItems: null` selects the first seven enabled items. An explicit `[]` clears the dock.
+
+### Shortcut icons
+
+In Settings → Dock, choose a preset or upload a static SVG for each shortcut. The item editor offers the same controls. The SVG is stored inline in `dockSvg`. An enabled icon replaces the label. Disabling keeps it bound and displays `shortName` or the full name instead. Clearing removes the binding.
+
+```powershell
+zd add page guide --dir ./sites/demo --dock-svg .\guide.svg
+zd edit guide --dock-svg .\book.svg --short-name Guide
+zd edit guide --dock-svg-enabled false
+zd edit guide --dock-svg-enabled true
+zd edit guide --clear-dock-svg
+zd settings clickSound=false preloadHome=false
+```
+
+Use UTF-8 SVG up to 64 KiB, preferably with a `viewBox`. Shapes, paths, strokes and gradients are supported. Use `currentColor` for monochrome icons, convert text to paths and omit scripts, external resources and animation. The Windows ring uses Direct2D in the background and falls back to text if rendering fails.
+
+<img src="docs/images/shortcut-editor.png" width="720" alt="Dock icon and short name settings">
 
 ## CLI
 
@@ -221,7 +240,7 @@ Exit codes: `0` ok, `1` error, `2` hub not running. `--no-color` or `NO_COLOR` d
 
 ## Design notes
 
-**Zero dependencies.** No bundler, no framework, no `node_modules`. The cost is UI written as template strings in a single `lib/panel.js`; the payoff is that a clone runs immediately and won't rot in six months.
+**Zero dependencies.** No bundler, no framework, no `node_modules`. The cost is UI written as template strings in `lib/panel.js` and `lib/panel-ui.js`; the payoff is that a clone runs immediately and won't rot in six months.
 
 **State is decided by the port.** `starting → running` is gated on a **TCP connect**, not "the process started". A green card means "the port actually accepts connections". Services without `port` fall back to liveness checks.
 
@@ -253,8 +272,8 @@ No token, because it's local-only. For LAN access you'd add your own.
 - **On-disk logs keep one generation.** `logs/<id>.log` rotates to `.log.1` at 2MB, overwriting the previous one. They answer "where did it just crash", not "what happened last month". The in-memory buffer holds 500 lines for SSE replay and matches the file.
 - **No reverse proxy.** Each service keeps its own port; the hub only discovers, starts, stops, and links.
 - **The desktop shell is Windows-only in practice.** `taskkill`, `CREATE_NO_WINDOW`, `MessageBoxW` are Windows branches, and it needs the system WebView2 runtime.
-- **Long names don't fit in the ring.** Two limits: character count (CJK = 2 units, others = 1, cap 10 units = 5 CJK chars), then pixel width (~85px at 13px bold). Overflow gets an ellipsis; use `shortName` to control it.
-- **Silent start creates no main window.** WebView2 is initialized on the first request from the tray, the wake socket, or the ring's home button, which adds ~0.3–0.6s; once created, it also stays resident while hidden in the tray until the app exits.
+- **Ring labels** wrap to two lines using measured widths. Very long labels may still be shortened. Hover for the full name.
+- **Preloading uses background memory.** With `preloadHome=false`, WebView2 starts on first use.
 - **The ring opens into an arc near screen edges.** The closer the cursor is to the edge, the shallower the arc. Every button stays visible, including at corners.
 - **The panel dock has no exit animation on focus loss.** That path destroys the window directly from Python; calling WebView2's `evaluate_js` from a worker thread hits COM threading restrictions. JS-controlled exits (clicking a card, opening logs) do fade out. Restoring the main window from the tray fades in inside the page, not at the Win32 layer.
 - **Hotkeys are globally exclusive.** Once registered, no other app receives that combo. Change it in Settings if it collides.

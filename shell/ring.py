@@ -24,8 +24,7 @@
 - 整帧在内存里画完才 `ShowWindow`，第一帧就是动画第 0 帧，没有空环中间态
 - 不启动 WebView2，热键到出现从几百毫秒降到几十毫秒
 
-命中还是用 `SetWindowRgn`，但职责变了：**只管鼠标**，不管绘制。区域外的
-点击照样穿透到桌面，环内的绘制完全由 alpha 决定。两者互不干扰。
+窗口区域为回弹与辉光预留空间；零 alpha 像素穿透到桌面，槽位再按实际轮廓命中。
 """
 
 from __future__ import annotations
@@ -39,6 +38,7 @@ import urllib.request
 from ctypes import wintypes
 
 import theme
+from hotkey import parse_hotkey
 from runtime_paths import CONFIG, SHELL_DATA
 from windows_clr import load_clr
 
@@ -47,11 +47,12 @@ LOG_FILE = SHELL_DATA / "desktop.log"
 # ---- 几何：必须和 panel.js 的 RING_CSS / RING_JS 保持一致 ----
 RING_W = RING_H = 400
 CX = CY = 200.0
-R_OUT, R_IN, RC = 184.0, 66.0, 10.0
+R_OUT, R_IN, RC = 184.0, 88.0, 3.0
 CONTENT_R = (R_OUT + R_IN) / 2.0
 MAX_HALF = 34.0
 # 相邻扇形之间留的角度（每块各让一半）。太大文字放不下，太小会糊成一片。
-SECTOR_GAP_DEG = 2.0
+SECTOR_GAP_DEG = 1.65
+HUB_R = 75.0
 MAX_SLOTS = 8
 EDGE_ARC_SWEEP = 18.0
 EDGE_ARC_PITCH = 96.0
@@ -59,34 +60,21 @@ EDGE_ARC_DEPTH = 90.0
 EDGE_MAX_CURSOR_GAP = R_IN * 1.5
 HOME = "__home"
 
-# ---- 配色兜底：正常由 theme.py 按桌面区域生成；取色失败时才用这组值 ----
-SECTOR = "#161b26"
-SECTOR_HOVER = "#1f2a3a"
-SECTOR_RUNNING = "#1a2431"
-SECTOR_RUNNING_HOVER = "#22303f"
-SECTOR_BUSY = "#1a212e"
-SECTOR_BUSY_HOVER = "#232d3e"
-SECTOR_ERR = "#1e1a1c"
-SECTOR_ERR_HOVER = "#2b2023"
-SECTOR_HOME = "#141c28"
-SECTOR_HOME_HOVER = "#1a2433"
-
-TEXT = "#9aa6b8"
-TEXT_HOVER = "#dfe6f0"
-TEXT_RUNNING = "#7ee787"
-TEXT_HOME = "#7fb0e8"
-TEXT_ERR = "#ff7b72"
-
-ICO = "#7d8799"
-ICO_HOVER = "#c9d4e3"
-ICO_HOME = "#7fb0e8"
+# 石墨表面与主面板一致。桌面取样只影响边线，避免深浅切换改变 SVG 对比度。
+SECTOR = "#202126"
+SECTOR_HOME = "#293331"
+MINT = "#b3dacf"
+REFLECTION = "#66dfc6"
+TEXT = "#eeeff3"
+TEXT_RUNNING = "#88c6a1"
+TEXT_ERR = "#ffaaa5"
 
 # ---- 动画参数：和 CSS 侧共用同一套节奏（见 panel.js 的 --anim-* 变量）----
 BLOOM_MS = 340
 BLOOM_STAGGER_MS = 25
 COLLAPSE_RATIO = 0.65        # 退场 / 入场；0.65 比原来的 0.56 更平衡
 FRAME_MS = 15
-HOVER_MS = 120               # hover 颜色渐变时长
+HOVER_MS = 160               # hover 颜色渐变时长
 HOVER_STEPS = 8              # 渐变量化级数，让 brush 缓存能一直命中
 IDLE_POLL_MS = 120           # 无动画时的消息轮询间隔
 SNAPSHOT_POLL_S = 0.35
@@ -98,11 +86,10 @@ FIRST_FRAME_MS = FRAME_MS * 0.8
 BACK_C1 = 1.70158
 BACK_C3 = BACK_C1 + 1
 
-# 图标按这个倍数放大。pen 宽度要除以它，否则描边会跟着变粗显得笨重。
-ICON_SCALE = 1.45
-
-# 名字最多几个汉字宽。中英文自动等效：5 个中文 ≈ 10 个英文字符。
-NAME_MAX_HAN = 5
+# 在快照线程栅格化。144px 可覆盖最高 3× 的 44px 图标。
+SVG_SIZE = 144
+SVG_INK = TEXT
+TILE_PAD = 7
 
 # ---- Win32 ----
 user32 = ctypes.windll.user32
@@ -128,6 +115,7 @@ WM_DESTROY = 0x0002
 WM_CLOSE = 0x0010
 WM_TIMER = 0x0113
 WM_MOUSEMOVE = 0x0200
+WM_MOUSELEAVE = 0x02A3
 WM_LBUTTONDOWN = 0x0201
 WM_RBUTTONDOWN = 0x0204
 WM_KEYDOWN = 0x0100
@@ -221,6 +209,22 @@ class MONITORINFO(ctypes.Structure):
         ("rcWork", wintypes.RECT),
         ("dwFlags", wintypes.DWORD),
     ]
+
+
+class TOOLINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.UINT), ("uFlags", wintypes.UINT), ("hwnd", wintypes.HWND),
+        ("uId", ctypes.c_size_t), ("rect", wintypes.RECT), ("hinst", wintypes.HINSTANCE),
+        ("lpszText", wintypes.LPWSTR), ("lParam", ctypes.c_ssize_t), ("lpReserved", ctypes.c_void_p),
+    ]
+
+
+class TRACKMOUSEEVENT(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
+                ("hwndTrack", wintypes.HWND), ("dwHoverTime", wintypes.DWORD)]
+
+
+user32.TrackMouseEvent.argtypes = [ctypes.POINTER(TRACKMOUSEEVENT)]
 
 
 # 64 位下指针必须显式声明 argtypes，否则 ctypes 会把句柄截成 32 位。
@@ -359,6 +363,8 @@ _get_monitor_info.restype = wintypes.BOOL
 user32.LoadCursorW.argtypes = [wintypes.HINSTANCE, ctypes.c_void_p]
 user32.LoadCursorW.restype = wintypes.HANDLE
 
+gdi32.CreateEllipticRgn.argtypes = [ctypes.c_int] * 4
+gdi32.CreateEllipticRgn.restype = wintypes.HANDLE
 gdi32.CreatePolygonRgn.argtypes = [ctypes.POINTER(wintypes.POINT), ctypes.c_int, ctypes.c_int]
 gdi32.CreatePolygonRgn.restype = wintypes.HANDLE
 gdi32.CreateRectRgn.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
@@ -517,10 +523,11 @@ def _build_open_arc(count, cursor_x, cursor_y, bounds, dpi, inward, opening, res
         slots[(first + offset) % count] = outline, anchor
 
     # 一次平移整条弧，拐角处也让全部按钮和文字落在同一显示器内。
-    min_x = min(min(min(x for x, _ in points), ax - 44) for points, (ax, _) in slots) - 3
-    max_x = max(max(max(x for x, _ in points), ax + 44) for points, (ax, _) in slots) + 3
-    min_y = min(min(min(y for _, y in points), ay - 26) for points, (_, ay) in slots) - 3
-    max_y = max(max(max(y for _, y in points), ay + 26) for points, (_, ay) in slots) + 3
+    margin = 14
+    min_x = min(min(x for x, _ in points) for points, _ in slots) - margin
+    max_x = max(max(x for x, _ in points) for points, _ in slots) + margin
+    min_y = min(min(y for _, y in points) for points, _ in slots) - margin
+    max_y = max(max(y for _, y in points) for points, _ in slots) + margin
     span_x, span_y = max_x - min_x, max_y - min_y
     scale = min(dpi, screen_w / span_x, screen_h / span_y)
     if reserve_gap:
@@ -598,28 +605,27 @@ def _place_arc(slots, cursor_x, cursor_y, bounds, w, h, scale, dpi, x, y):
 
 
 def apply_hit_region(hwnd, w, h, count, scale, arc_slots=None) -> bool:
-    """把窗口的**鼠标命中区域**裁成 N 块扇形的并集。
-
-    注意这只影响鼠标，不影响绘制 —— 绘制完全由分层窗口的 alpha 决定。
-    环外点击因此会穿透到桌面，不会有个看不见的矩形挡着。
-
-    区域外扩 1.5px 把抗锯齿带包进来，避免边缘那 1px 点不动。
-    """
+    """保留轮廓外的辉光、位移和回弹空间。透明的像素仍然穿透。"""
     cx, cy = w // 2, h // 2
     step = 360.0 / max(1, count)
-    half = min(step / 2 - SECTOR_GAP_DEG, MAX_HALF)
-    R = (R_OUT + 1.5) * scale
-    r = max(2.0, (R_IN - 1.5) * scale)
+    half = min(step / 2 - SECTOR_GAP_DEG, MAX_HALF) + 12
+    R = (R_OUT + 17) * scale
+    r = max(2.0, (R_IN - 18) * scale)
     rc = RC * scale
 
     total = None
+    if arc_slots is None:
+        rr = math.ceil((HUB_R + 3) * scale)
+        total = gdi32.CreateEllipticRgn(cx - rr, cy - rr, cx + rr, cy + rr) or None
     try:
         for i in range(count):
             if arc_slots is None:
                 mid = i * step
                 pts = sector_polygon(cx, cy, R, r, rc, mid - half, mid + half)
             else:
-                pts = [(x * scale, y * scale) for x, y in arc_slots[i][0]]
+                points, (ax, ay) = arc_slots[i]
+                pts = [((ax + (x - ax) * 1.44) * scale, (ay + (y - ay) * 1.44) * scale)
+                       for x, y in points]
             n = len(pts)
             arr = (wintypes.POINT * n)()
             for j, (x, y) in enumerate(pts):
@@ -658,6 +664,11 @@ def ease_out_back(t: float) -> float:
     """cubic-bezier(.34,1.56,.64,1) 的近似 —— 冲过头再回弹，和 CSS 一致。"""
     u = t - 1
     return 1 + BACK_C3 * u * u * u + BACK_C1 * u * u
+
+
+def ease_out_quad(t: float) -> float:
+    """hover 颜色渐变用的缓出。"""
+    return 1.0 - (1.0 - t) * (1.0 - t)
 
 
 def ease_in_back(t: float) -> float:
@@ -700,15 +711,17 @@ def _system_motion() -> bool:
 
 
 class Slot:
-    __slots__ = ("id", "name", "kind", "status", "url", "is_home")
+    __slots__ = ("id", "name", "kind", "status", "url", "is_home", "full_name", "svg")
 
-    def __init__(self, id, name, kind, status="", url="", is_home=False):
+    def __init__(self, id, name, kind, status="", url="", is_home=False, *, full_name=None, svg=""):
         self.id = id
         self.name = name
         self.kind = kind
         self.status = status
         self.url = url
         self.is_home = is_home
+        self.full_name = full_name or name
+        self.svg = svg
 
 
 # ============================================================
@@ -730,7 +743,8 @@ def _load_gdip():
         clr = load_clr()
 
         clr.AddReference("System.Drawing")
-        from System import Array, IntPtr
+        from System import Array, Byte, IntPtr
+        from System.IO import MemoryStream
         from System.Drawing import (
             Bitmap,
             Color,
@@ -746,12 +760,19 @@ def _load_gdip():
             StringFormat,
             StringFormatFlags,
         )
-        from System.Drawing.Drawing2D import FlushIntention, GraphicsPath, LineCap, LineJoin, Matrix, SmoothingMode
+        from System.Drawing.Drawing2D import (
+            FlushIntention, GraphicsPath, InterpolationMode, LineCap, LinearGradientBrush, LineJoin,
+            Matrix, PathGradientBrush, SmoothingMode,
+        )
         from System.Drawing.Imaging import PixelFormat
 
         _gdip.update(
             Array=Array,
             Bitmap=Bitmap,
+            Byte=Byte,
+            MemoryStream=MemoryStream,
+            LinearGradientBrush=LinearGradientBrush,
+            InterpolationMode=InterpolationMode,
             Color=Color,
             Font=Font,
             FontStyle=FontStyle,
@@ -770,6 +791,7 @@ def _load_gdip():
             StringAlignment=StringAlignment,
             StringFormat=StringFormat,
             Matrix=Matrix,
+            PathGradientBrush=PathGradientBrush,
             SmoothingMode=SmoothingMode,
             PixelFormat=PixelFormat,
         )
@@ -794,20 +816,6 @@ def _ptf(pts):
     d = _load_gdip()
     PointF = d["PointF"]
     return d["Array"][PointF]([PointF(float(x), float(y)) for x, y in pts])
-
-
-def _round_rect(x, y, w, h, r):
-    d = _load_gdip()
-    from System.Drawing.Drawing2D import GraphicsPath
-
-    p = GraphicsPath()
-    dd = r * 2
-    p.AddArc(d["RectangleF"](x, y, dd, dd), 180, 90)
-    p.AddArc(d["RectangleF"](x + w - dd, y, dd, dd), 270, 90)
-    p.AddArc(d["RectangleF"](x + w - dd, y + h - dd, dd, dd), 0, 90)
-    p.AddArc(d["RectangleF"](x, y + h - dd, dd, dd), 90, 90)
-    p.CloseFigure()
-    return p
 
 
 # ============================================================
@@ -849,7 +857,7 @@ def build_slots(port: int, *, offline: bool = False) -> list:
     data = None
     if not offline:
         try:
-            data = _http("/api/state", port, timeout=0.8)
+            data = _http("/api/state?view=dock", port, timeout=0.8)
         except Exception:
             pass
     if data is None:
@@ -873,7 +881,10 @@ def build_slots(port: int, *, offline: bool = False) -> list:
         slots.append(
             Slot(
                 id=it.get("id"),
-                name=(it.get("shortName") or it.get("name") or it.get("id") or "")[:24],
+                name=it.get("shortName") or it.get("name") or it.get("id") or "",
+                full_name=it.get("name") or it.get("id"),
+                svg=(it.get("dockSvg") or "") if it.get("dockSvgEnabled") is not False
+                     and isinstance(it.get("dockSvg"), str) and len(it["dockSvg"]) <= 65536 else "",
                 kind=it.get("kind", "service"),
                 status=rt.get("status") or "",
                 url=rt.get("url") or it.get("url") or "",
@@ -912,18 +923,25 @@ class RingDock:
         self._snapshot_wake = threading.Event()
         self._snapshot_thread = None
         self._slot_snapshot = None
+        self._svg_snapshot = {}   # 后台原子替换，只存当前槽位的PNG（含失败结果）
+        self._svg_generation = 0   # 快照替换后让已有静止态图块重新绘制
+        self._svg_images = {}     # GDI+ Bitmap 仅由窗口线程创建和释放
         self._palette_snapshot = None
         self._reveal_generation = 0
         self._request_time = 0.0
         self._first_frame_ms = 0.0
         self._hit_region = None
         self._arc_slots = None
-        self._arc_paths = {}
         self._class_name = f"ZenDockRing_{id(self):x}"
         self._class_hinstance = None
         self._slots = []
         self._count = 1
         self._hover = -1
+        self._tooltip = 0
+        self._tool_info = None
+        self._tracking_leave = False
+        self.click_sound = True
+        self._hotkey_label = "Alt + X"
         self._err = {}          # id -> 短消息
         self._busy = set()
         self._scale = 1.0
@@ -975,13 +993,13 @@ class RingDock:
         # 绘制缓存。每帧重建 GDI+ 对象是卡顿的根源 —— 400×400 的位图上
         # 8 块扇形 × (GraphicsPath + SolidBrush + Pen + 图标路径) 就是几十个
         # .NET 对象，实测一帧要 31ms，515ms 的动画只跑得出 8 帧。
-        self._paths = {}      # (idx, count) -> GraphicsPath（扇形轮廓，形状固定）
         self._brushes = {}    # hex -> SolidBrush（颜色固定，整帧 alpha 走 SourceConstantAlpha）
         self._pens = {}       # hex -> Pen
-        self._icon_cache = {}  # kind -> [GraphicsPath]
-        self._label_cache = {} # (id, count, raw) -> 截断后的文本
-        self._budget_px = None  # 5 个汉字的宽度，第一次测量后缓存
+        self._geometry = {}     # 当前布局下的轮廓、锚点、文字宽度与高光
+        self._tiles = {}        # (槽位, 量化档) → 预渲染 tile，hover 期间整块插值缩放
+        self._label_cache = {}
         self._fmt = None      # 复用的 StringFormat
+        self._hub_mark = None
 
     # ---- 对外 ----
 
@@ -1112,6 +1130,7 @@ class RingDock:
         if not imm32.ImmAssociateContextEx(hwnd, None, 0):
             log("解除圆环窗口的输入法关联失败")
         self.hwnd = hwnd
+        self._create_tooltip(hinst)
         log(f"窗口已建 {self._w}x{self._h} @({x},{y}) scale={self._scale:.2f} 圆心目标=({x + self._w // 2},{y + self._h // 2})")
 
         self._ensure_hit_region()
@@ -1126,6 +1145,27 @@ class RingDock:
         key = self._w, self._h, self._count, self._scale, self._arc_slots
         if key != self._hit_region and apply_hit_region(self.hwnd, *key):
             self._hit_region = key
+
+    def _create_tooltip(self, hinst):
+        ctypes.windll.comctl32.InitCommonControls()
+        self._tooltip = user32.CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW, "tooltips_class32", None, WS_POPUP | 3,
+            0, 0, 0, 0, self.hwnd, None, hinst, None,
+        )
+        if self._tooltip:
+            info = TOOLINFO()
+            info.cbSize, info.uFlags = ctypes.sizeof(info), 0x11  # IDISHWND | SUBCLASS
+            info.hwnd = info.uId = self.hwnd
+            info.lpszText = ""
+            self._tool_info = info
+            user32.SendMessageW(self._tooltip, 0x400 + 50, 0, ctypes.addressof(info))
+            user32.SendMessageW(self._tooltip, 0x400 + 24, 0, 360)  # SETMAXTIPWIDTH
+
+    def _set_tooltip(self, text):
+        if self._tooltip:
+            user32.SendMessageW(self._tooltip, 0x400 + 28, 0, 0)  # POP
+            self._tool_info.lpszText = text
+            user32.SendMessageW(self._tooltip, 0x400 + 57, 0, ctypes.addressof(self._tool_info))
 
     def _target_rect(self):
         """按**当前**鼠标位置和所在屏 DPI 算出窗口该在哪、多大。
@@ -1151,6 +1191,12 @@ class RingDock:
         「播放动画和过渡效果」里关掉动画时，full 会自动降级成 reduced。
         """
         st = read_settings()
+        try:
+            _, _, hotkey = parse_hotkey(st.get("hotkey") or "alt+x")
+            self._hotkey_label = " + ".join(part.title() for part in hotkey.split("+"))
+        except ValueError:
+            self._hotkey_label = ""
+        self.click_sound = st.get("clickSound") is not False
         motion = st.get("animations") or "full"
         if motion not in ("full", "reduced", "off"):
             motion = "full"
@@ -1180,6 +1226,27 @@ class RingDock:
             self.stagger_ms = max(0, round(ms * BLOOM_STAGGER_MS / BLOOM_MS))
             self.collapse_ms = max(60, round(ms * COLLAPSE_RATIO))
             self.hover_ms = HOVER_MS
+
+    def _prepare_svg_snapshot(self, slots):
+        sources = {slot.svg for slot in slots if slot.svg}
+        previous = self._svg_snapshot
+        if sources == previous.keys():
+            return
+        from svg_icon import render_svg
+        current = {}
+        for svg in sources:
+            if svg in previous:
+                current[svg] = previous[svg]
+                continue
+            try:
+                current[svg] = render_svg(svg, SVG_SIZE, SVG_INK)
+            except Exception as exc:
+                log(f"圆环 SVG 使用文字回退：{type(exc).__name__}")
+                current[svg] = None
+        self._svg_snapshot = current
+        self._svg_generation += 1
+        if self._shown and self.hwnd:
+            user32.PostMessageW(self.hwnd, WM_ZD_FRAME, 0, 0)
 
     @staticmethod
     def _nearby_rect(a, b) -> bool:
@@ -1248,9 +1315,14 @@ class RingDock:
                     next_state = now + STATE_REFRESH_S
                     try:
                         offline = self._hub_ready is not None and not self._hub_ready.is_set()
-                        self._slot_snapshot = build_slots(self.port, offline=offline)
+                        slots = build_slots(self.port, offline=offline)
+                        self._prepare_svg_snapshot(slots)
+                        self._slot_snapshot = slots
                     except (AttributeError, TypeError, ValueError) as e:
                         log(f"圆环预取条目失败：{type(e).__name__}: {e}")
+            elif self._slot_snapshot is None:
+                # 用户冷启动时已唤出圆环，此时为离线配置中的图标补上首张快照。
+                self._prepare_svg_snapshot(self._slots)
             self._snapshot_wake.wait(SNAPSHOT_POLL_S)
             self._snapshot_wake.clear()
 
@@ -1264,8 +1336,7 @@ class RingDock:
         else:
             palette, colors = None, self._fallback_ring_colors
         if colors != self._ring_colors:
-            self._brushes.clear()
-            self._pens.clear()
+            self._clear_materials()
         self._palette, self._ring_colors = palette, colors
         self._fill_alpha = float(colors.get("fill_alpha", 0.9)) if colors else 1.0
 
@@ -1325,7 +1396,7 @@ class RingDock:
                     continue
                 wait = max(1, int((self._next_frame_at - now) * 1000))
             else:
-                wait = IDLE_POLL_MS
+                wait = INFINITE
             user32.MsgWaitForMultipleObjects(0, None, False, wait, QS_ALLINPUT)
 
     # ---- 消息处理 ----
@@ -1338,6 +1409,10 @@ class RingDock:
                 return 0
             if msg == WM_MOUSEMOVE:
                 self._on_move(lparam)
+                return 0
+            if msg == WM_MOUSELEAVE:
+                self._tracking_leave = False
+                self._set_hover(-1)
                 return 0
             if msg == WM_LBUTTONDOWN:
                 self._on_click(lparam)
@@ -1384,29 +1459,27 @@ class RingDock:
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
     def _hit(self, lparam):
-        """客户区坐标 → 槽位编号。"""
+        """客户区坐标 → 槽位编号。命中与绘制使用同一个入退场变换。"""
         x = ctypes.c_short(lparam & 0xFFFF).value / self._scale
         y = ctypes.c_short((lparam >> 16) & 0xFFFF).value / self._scale
-        if self._arc_slots is not None:
-            return next((i for i in range(self._count) if self._sector_path(i).IsVisible(x, y)), -1)
-        dx = x - CX
-        dy = y - CY
-        r = math.hypot(dx, dy)
-        if r < R_IN - 2 or r > R_OUT + 2:
-            return -1
-        deg = math.degrees(math.atan2(dx, -dy)) % 360.0
-        step = 360.0 / max(1, self._count)
-        idx = int(round(deg / step)) % self._count
-        half = min(step / 2 - SECTOR_GAP_DEG, MAX_HALF)
-        diff = abs(((deg - idx * step + 180) % 360) - 180)
-        return idx if diff <= half + 1 else -1
+        for i in range(self._count):
+            size, tx, ty = self._slot_transform(i, self._progress(i))
+            if size > 0.002 and self._sector_path(i).IsVisible((x - tx) / size, (y - ty) / size):
+                return i
+        return -1
 
     def _on_move(self, lparam):
-        idx = self._hit(lparam)
+        if not self._tracking_leave and self.hwnd:
+            event = TRACKMOUSEEVENT(ctypes.sizeof(TRACKMOUSEEVENT), 2, self.hwnd, 0)
+            self._tracking_leave = bool(user32.TrackMouseEvent(ctypes.byref(event)))
+        self._set_hover(self._hit(lparam))
+
+    def _set_hover(self, idx):
         if idx == self._hover:
             return
         was_animating = self._need_frame()
         self._hover = idx
+        self._set_tooltip(self._slots[idx].full_name if idx >= 0 else "")
         if self.motion == "off" or self.hover_ms <= 0:
             # 关掉动效时别留半截渐变，直接落到终态
             self._hover_t = [1.0 if i == idx else 0.0 for i in range(self._count)]
@@ -1422,8 +1495,18 @@ class RingDock:
     def _on_click(self, lparam):
         idx = self._hit(lparam)
         if idx < 0 or idx >= len(self._slots):
+            if self._arc_slots is None:
+                x = ctypes.c_short(lparam & 0xFFFF).value / self._scale
+                y = ctypes.c_short((lparam >> 16) & 0xFFFF).value / self._scale
+                if math.hypot(x - CX, y - CY) <= HUB_R + 1:
+                    self._begin_close()
             return
         slot = self._slots[idx]
+        if self._closing or slot.id in self._busy or slot.status in ("starting", "stopping"):
+            return
+        if self.click_sound:
+            from feedback import play_click
+            play_click()
         if slot.is_home:
             log("点主页")
             self._begin_close(after=self.on_home)
@@ -1439,6 +1522,9 @@ class RingDock:
         if slot.is_home:
             self._begin_close()
             return
+        if self.click_sound and not self._closing:
+            from feedback import play_click
+            play_click()
         self._begin_close(after=lambda: self.on_logs and self.on_logs(slot.id))
 
     def _activate(self, slot: Slot) -> None:
@@ -1594,6 +1680,8 @@ class RingDock:
         self._closing = False
         self._ready = False
         self._hover = -1
+        self._set_tooltip("")
+        self._tracking_leave = False
         self._hover_t = [0.0] * max(1, self._count)
         user32.ShowWindow(self.hwnd, SW_HIDE)
         self._shown = False
@@ -1615,11 +1703,15 @@ class RingDock:
             self._reveal_generation += 1
             self._load_anim()
             self._slots = self._slot_snapshot or self._slots
-            self._count = len(self._slots)
-            self._reset_arc_layout()
-            rect, scale, self._arc_slots = self._layout_for_target(self._target_rect(), self._count)
+            count = len(self._slots)
+            rect, scale, arc_slots = self._layout_for_target(self._target_rect(), count)
+            if count != self._count or arc_slots != self._arc_slots or scale != self._scale:
+                self._reset_arc_layout()
+            self._count, self._arc_slots = count, arc_slots
+            self._label_cache.clear()
             self._place(rect, scale)
             self._use_cached_palette(rect)
+            self._prune_images()
             self._hover = -1
             self._hover_t = [0.0] * self._count
             self._err.clear()
@@ -1633,6 +1725,7 @@ class RingDock:
             self._render()
             user32.ShowWindow(self.hwnd, SW_SHOWNOACTIVATE)
             self._shown = True
+            self._snapshot_wake.set()
             # 首张可见图提交后再起钟，资源初始化和 ShowWindow 不消耗动画时长。
             shown_at = time.perf_counter()
             self._first_frame_ms = (shown_at - self._request_time) * 1000
@@ -1715,7 +1808,7 @@ class RingDock:
         全部失效。改成整帧 alpha（走 UpdateLayeredWindow 的 SourceConstantAlpha，
         零额外成本）之后，颜色在整个动画里不变，brush/pen 可以一直复用。
         """
-        if self._phase == "idle":
+        if self._phase == "idle" or self.motion != "full":
             return 1.0
         elapsed = self._frame_elapsed_ms
         if self._phase == "bloom":
@@ -1747,31 +1840,62 @@ class RingDock:
 
     # ---- 缓存 ----
 
+    def _clear_tiles(self):
+        for _, bitmap, _ in self._tiles.values():
+            bitmap.Dispose()
+        self._tiles.clear()
+
+    def _clear_materials(self):
+        self._clear_tiles()
+        for cache in (self._brushes, self._pens):
+            for resource in cache.values():
+                resource.Dispose()
+            cache.clear()
+
     def _reset_arc_layout(self) -> None:
         self._arc_slots = None
-        for path in self._arc_paths.values():
+        self._clear_tiles()
+        self._label_cache.clear()
+        for path, _, _, _ in self._geometry.values():
             path.Dispose()
-        self._arc_paths.clear()
+        self._geometry.clear()
 
-    def _sector_path(self, idx: int):
+    def _slot_geometry(self, idx):
+        cached = self._geometry.get(idx)
+        if cached is not None:
+            return cached
         d = _load_gdip()
         if self._arc_slots is not None:
-            path = self._arc_paths.get(idx)
-            if path is None:
-                path = d["GraphicsPath"]()
-                path.AddPolygon(_ptf(self._arc_slots[idx][0]))
-                self._arc_paths[idx] = path
-            return path
-        key = (idx, self._count)
-        p = self._paths.get(key)
-        if p is None:
+            points, (ax, ay) = self._arc_slots[idx]
+        else:
             step = 360.0 / max(1, self._count)
             half = min(step / 2 - SECTOR_GAP_DEG, MAX_HALF)
             mid = idx * step
-            p = d["GraphicsPath"]()
-            p.AddPolygon(_ptf(sector_polygon(CX, CY, R_OUT, R_IN, RC, mid - half, mid + half)))
-            self._paths[key] = p
-        return p
+            points = sector_polygon(CX, CY, R_OUT, R_IN, RC, mid - half, mid + half)
+            ax = CX + CONTENT_R * math.sin(math.radians(mid))
+            ay = CY - CONTENT_R * math.cos(math.radians(mid))
+
+        path = d["GraphicsPath"]()
+        path.AddPolygon(_ptf(points))
+        # 在文字上下边沿分别与轮廓求交。斜向扇区和靠边展开的按钮宽度各不相同。
+        extent = 82.0
+        for y in (ay - 17, ay, ay + 17):
+            intersections = []
+            px, py = points[-1]
+            for x2, y2 in points:
+                if (py > y) != (y2 > y):
+                    intersections.append(px + (x2 - px) * (y - py) / (y2 - py))
+                px, py = x2, y2
+            left = max((x for x in intersections if x <= ax), default=ax)
+            right = min((x for x in intersections if x >= ax), default=ax)
+            extent = min(extent, ax - left, right - ax)
+        width = max(24, math.floor(2 * extent - 7))
+        cached = path, (ax, ay), path.GetBounds(), width
+        self._geometry[idx] = cached
+        return cached
+
+    def _sector_path(self, idx):
+        return self._slot_geometry(idx)[0]
 
     def _brush(self, hexcolor: str):
         b = self._brushes.get(hexcolor)
@@ -1780,89 +1904,16 @@ class RingDock:
             self._brushes[hexcolor] = b
         return b
 
-    def _brush_alpha(self, hexcolor: str, alpha: float):
-        """Semi-transparent sector fill; foreground stays fully opaque."""
-        key = (hexcolor, round(float(alpha), 3))
-        b = self._brushes.get(key)
-        if b is None:
-            b = _load_gdip()["SolidBrush"](_argb(hexcolor, alpha))
-            self._brushes[key] = b
-        return b
-
-    def _pen(self, hexcolor: str, width: float = 1.4):
-        key = (hexcolor, round(width, 2))
-        p = self._pens.get(key)
-        if p is None:
+    def _pen(self, color, width, alpha=1.0):
+        key = color, width, alpha
+        pen = self._pens.get(key)
+        if pen is None:
             d = _load_gdip()
-            p = d["Pen"](_color(hexcolor), width)
-            p.StartCap = d["LineCap"].Round
-            p.EndCap = d["LineCap"].Round
-            p.LineJoin = d["LineJoin"].Round
-            self._pens[key] = p
-        return p
-
-    def _icon_paths(self, kind: str):
-        """图标的描边路径，按 kind 缓存。坐标以图标中心为原点。"""
-        got = self._icon_cache.get(kind)
-        if got is not None:
-            return got
-        d = _load_gdip()
-        out = []
-        if kind == "home":
-            for dx, dy in ((-6, -6), (1, -6), (-6, 1), (1, 1)):
-                out.append(_round_rect(dx, dy, 5, 5, 1))
-        elif kind == "service":
-            out.append(_round_rect(-7, -6, 14, 12, 2))
-        elif kind in ("script", "launch"):
-            p = d["GraphicsPath"]()
-            p.AddPolygon(_ptf([(-5, -6), (5, 0), (-5, 6)]))
-            p.CloseFigure()
-            out.append(p)
-        else:
-            out.append(_round_rect(-5, -7, 10, 14, 1.5))
-        self._icon_cache[kind] = out
-        return out
-
-    def _sector_color(self, slot: Slot, t: float) -> str:
-        """t 是这一块 hover 渐变的进度 0..1，不是布尔。"""
-        colors = self._ring_colors or {}
-        if slot.is_home:
-            base = colors.get("sector_home", SECTOR_HOME)
-            hot = colors.get("sector_home_hover", SECTOR_HOME_HOVER)
-        elif slot.status in ("crashed", "failed") or slot.id in self._err:
-            base = colors.get("sector_err", SECTOR_ERR)
-            hot = colors.get("sector_err_hover", SECTOR_ERR_HOVER)
-        elif slot.status in ("starting", "stopping") or slot.id in self._busy:
-            base = colors.get("sector_busy", SECTOR_BUSY)
-            hot = colors.get("sector_busy_hover", SECTOR_BUSY_HOVER)
-        elif slot.status == "running":
-            base = colors.get("sector_running", SECTOR_RUNNING)
-            hot = colors.get("sector_running_hover", SECTOR_RUNNING_HOVER)
-        else:
-            base = colors.get("sector", SECTOR)
-            hot = colors.get("sector_hover", SECTOR_HOVER)
-        return _mix_hex(base, hot, t)
-
-    def _fg_color(self, slot: Slot, t: float, icon: bool) -> str:
-        colors = self._ring_colors or {}
-        if slot.is_home:
-            key = "ico_home" if icon else "text_home"
-            base = hot = colors.get(key, ICO_HOME if icon else TEXT_HOME)
-        elif slot.status in ("crashed", "failed") or slot.id in self._err:
-            base = hot = colors.get("text_err", TEXT_ERR)
-        elif slot.status == "running":
-            base = hot = colors.get(
-                "ico_hover" if icon else "text_running",
-                ICO_HOVER if icon else TEXT_RUNNING,
-            )
-        else:
-            if icon:
-                base = colors.get("ico", ICO)
-                hot = colors.get("ico_hover", ICO_HOVER)
-            else:
-                base = colors.get("text", TEXT)
-                hot = colors.get("text_hover", TEXT_HOVER)
-        return _mix_hex(base, hot, t)
+            pen = d["Pen"](_argb(color, alpha), width)
+            pen.StartCap = pen.EndCap = d["LineCap"].Round
+            pen.LineJoin = d["LineJoin"].Round
+            self._pens[key] = pen
+        return pen
 
     def _ensure_surface(self):
         """Bitmap / Graphics / DIBSection 全部复用，只按尺寸重建。"""
@@ -1897,6 +1948,7 @@ class RingDock:
         )
         self._graphics = d["Graphics"].FromImage(self._bitmap)
         self._graphics.SmoothingMode = d["SmoothingMode"].AntiAlias
+        self._graphics.InterpolationMode = d["InterpolationMode"].HighQualityBicubic
         try:
             from System.Drawing.Text import TextRenderingHint
 
@@ -1937,6 +1989,13 @@ class RingDock:
         g.Clear(d["Color"].Transparent)
         g.ScaleTransform(self._scale, self._scale)
 
+        self._draw_ring(g)
+        g.ResetTransform()
+        self._commit(self._global_alpha())
+
+    def _draw_ring(self, g):
+        if self._arc_slots is None:
+            self._paint_hub(g)
         for i, slot in enumerate(self._slots):
             s = self._progress(i)
             if s <= 0.002:
@@ -1944,64 +2003,225 @@ class RingDock:
             ht = self._hover_t[i] if i < len(self._hover_t) else 0.0
             self._draw_slot(g, slot, i, s, ht)
 
-        g.ResetTransform()
-        self._commit(self._global_alpha())
+        # 光在目标扇区的表面上衰减，独立于图块缓存，避免缓存键随两侧 hover 成倍增长。
+        for idx, t in enumerate(self._hover_t[:self._count]):
+            if t > 0.0:
+                self._reflect(g, idx, ease_out_quad(t))
 
-    def _draw_slot(self, g, slot, idx, s, ht) -> None:
-        step = 360.0 / max(1, self._count)
-        mid = idx * step
-        # Sector tint is slightly translucent; text/icon brushes below remain
-        # opaque so contrast was evaluated against the composited surface.
-        brush = self._brush_alpha(self._sector_color(slot, ht), self._fill_alpha)
-        path = self._sector_path(idx)
+    def _paint_hub(self, g):
+        d = _load_gdip()
+        for radius, surface, line in ((HUB_R, "#191a1e", "#657873"), (HUB_R - 5, SECTOR, "#383d42")):
+            rect = d["RectangleF"](CX - radius, CY - radius, 2 * radius, 2 * radius)
+            g.FillEllipse(self._brush(surface), rect)
+            g.DrawEllipse(self._pen(line, 1.), rect)
+        # 与面板同一枚双片 Z。只装饰空白区，不占用快捷项或参与 _hit。
+        if self._hub_mark is None:
+            z = [(2, 10), (7, 3), (30, 3), (32, 4), (33, 6), (32, 8), (16, 25), (6, 25), (21, 10)]
+            self._hub_mark = [
+                (_ptf([(CX + sign * (x - 18), CY - 11 + sign * (y - 18)) for x, y in z]), ink)
+                for sign, ink in ((1, MINT), (-1, "#8aaba3"))
+            ]
+        for points, ink in self._hub_mark:
+            g.FillPolygon(self._brush(ink), points)
+        lines = self._hotkey_lines()
+        for i, line in enumerate(lines):
+            y = CY + 21 if len(lines) == 1 else CY + 16 + i * 17
+            g.DrawString(line, self._font(), self._brush("#a9adb7"),
+                         d["PointF"](CX, y), self._string_format())
 
+    def _hotkey_lines(self):
+        """短组合留空格，长组合只在按键间换行，绝不省略主键。"""
+        label = self._hotkey_label
+        if not label:
+            return ()
+        key = ("hotkey", label)
+        if key not in self._label_cache:
+            pos = _load_gdip()["PointF"](0., 0.)
+            font, fmt = self._font(), self._string_format()
+
+            def width(text):
+                return self._graphics.MeasureString(text, font, pos, fmt).Width
+
+            compact = label.replace(" + ", "+")
+            if width(label) <= 112:
+                lines = (label,)
+            elif width(compact) <= 112:
+                lines = (compact,)
+            else:
+                breaks = ((compact[:i + 1], compact[i + 1:]) for i, c in enumerate(compact) if c == "+")
+                lines = min(breaks, key=lambda pair: max(map(width, pair)))
+            self._label_cache[key] = lines
+        return self._label_cache[key]
+
+    def _reflect(self, g, idx, strength):
+        d = _load_gdip()
+        x, y = self._slot_geometry(idx)[1]
+        radius = 141.
+        circle = d["GraphicsPath"]()
+        try:
+            circle.AddEllipse(d["RectangleF"](x - radius, y - radius, 2 * radius, 2 * radius))
+            light = d["PathGradientBrush"](circle)
+        finally:
+            circle.Dispose()
+        try:
+            light.CenterColor = _argb(REFLECTION, .46 * strength)
+            light.SurroundColors = d["Array"][d["Color"]]([_argb(REFLECTION, 0.)])
+            edge = d["Pen"](light, 1.6)
+            try:
+                for other in {(idx - 1) % self._count, (idx + 1) % self._count} - {idx}:
+                    path, (ax, ay), _, _ = self._slot_geometry(other)
+                    # 开放弧的首尾并不相邻。稀疏圆环也不跨大段空白投光。
+                    progress = self._progress(other)
+                    if math.hypot(x - ax, y - ay) > 178 or progress <= .002:
+                        continue
+                    size, tx, ty = self._slot_transform(other, progress)
+                    state = g.Save()
+                    try:
+                        g.TranslateTransform(tx, ty)
+                        g.ScaleTransform(size, size)
+                        g.FillPath(light, path)
+                        g.DrawPath(edge, path)
+                    finally:
+                        g.Restore(state)
+                if self._arc_slots is None:
+                    edge.Width = 2.5
+                    g.DrawEllipse(edge, d["RectangleF"](CX - HUB_R, CY - HUB_R, 2 * HUB_R, 2 * HUB_R))
+            finally:
+                edge.Dispose()
+        finally:
+            light.Dispose()
+
+    def _slot_transform(self, idx, progress):
+        """只有入退场移动扇片。悬停、选中、相邻反光只改变颜色。"""
+        if progress == 1.0:
+            return 1., 0., 0.
+        ax, ay = self._slot_geometry(idx)[1]
+        # 扇区绕自己展开并向外舒展。半径固定能给边缘屏幕的展开布局留出空间。
+        if self._arc_slots is None:
+            travel = (progress - 1) * 13
+            dx, dy = (ax - CX) / CONTENT_R * travel, (ay - CY) / CONTENT_R * travel
+        else:
+            dx, dy = 0.0, (1 - progress) * 6
+        return progress, ax * (1 - progress) + dx, ay * (1 - progress) + dy
+
+    def _draw_slot(self, g, slot, idx, s, ht):
+        d = _load_gdip()
+        ht = ease_out_quad(max(0.0, min(1.0, ht)))
+        q = round(ht * HOVER_STEPS)
         state = g.Save()
         try:
-            if self._arc_slots is None:
-                pivot_x, pivot_y = CX, CY
-            else:
-                pivot_x, pivot_y = self._arc_slots[idx][1]
-                # 展开时保留错峰和回弹，回弹幅度适应按钮间的间隙。
-                if s > 1.0:
-                    s = 1.0 + (s - 1.0) * 0.4
-            g.TranslateTransform(pivot_x, pivot_y)
-            g.ScaleTransform(s, s)
-            g.TranslateTransform(-pivot_x, -pivot_y)
-            g.FillPath(brush, path)
-            outlines = (self._ring_colors or {}).get("outlines")
-            if outlines:
-                for color, width in zip(outlines[idx], (2.0, 1.1)):
-                    g.DrawPath(self._pen(color, width), path)
-
-            if self._arc_slots is None:
-                pos = (CX + CONTENT_R * math.sin(math.radians(mid)),
-                       CY - CONTENT_R * math.cos(math.radians(mid)))
-            else:
-                pos = self._arc_slots[idx][1]
-            g.TranslateTransform(pos[0], pos[1])
-
-            self._draw_icon(g, slot, ht)
-            self._draw_label(g, slot, ht)
+            size, tx, ty = self._slot_transform(idx, s)
+            g.TranslateTransform(tx, ty)
+            g.ScaleTransform(size, size)
+            # 各档图块使用相同的像素边界，切换颜色时图标和文字保持原位。
+            key = (slot.id, slot.name, slot.status, slot.svg, self._svg_generation,
+                   self._err.get(slot.id), slot.id in self._busy, self._scale)
+            entry = self._tiles.get((idx, q))
+            if entry is None or entry[0] != key:
+                if entry:
+                    entry[1].Dispose()
+                    del self._tiles[idx, q]
+                bounds = self._slot_geometry(idx)[2]
+                scale = self._scale
+                x = math.floor((bounds.Left - TILE_PAD) * scale) / scale
+                y = math.floor((bounds.Top - TILE_PAD) * scale) / scale
+                w = math.ceil((bounds.Right + TILE_PAD - x) * scale)
+                h = math.ceil((bounds.Bottom + TILE_PAD - y) * scale)
+                tile = d["Bitmap"](w, h, d["PixelFormat"].Format32bppPArgb)
+                painter = d["Graphics"].FromImage(tile)
+                try:
+                    painter.SmoothingMode = g.SmoothingMode
+                    painter.TextRenderingHint = g.TextRenderingHint
+                    painter.InterpolationMode = d["InterpolationMode"].HighQualityBicubic
+                    painter.ScaleTransform(scale, scale)
+                    painter.TranslateTransform(-x, -y)
+                    self._paint_slot(painter, slot, idx, q / HOVER_STEPS)
+                except Exception:
+                    tile.Dispose()
+                    raise
+                finally:
+                    painter.Dispose()
+                entry = key, tile, d["RectangleF"](x, y, w / scale, h / scale)
+                self._tiles[idx, q] = entry
+            _, tile, rect = entry
+            source = d["RectangleF"](0., 0., float(tile.Width), float(tile.Height))
+            g.DrawImage(tile, rect, source, d["GraphicsUnit"].Pixel)
         finally:
             g.Restore(state)
 
-    def _draw_icon(self, g, slot, ht) -> None:
-        # 放大后 pen 会跟着变粗，所以宽度先除掉倍数，缩放回来正好还是 1.4px
-        pen = self._pen(self._fg_color(slot, ht, icon=True), 1.4 / ICON_SCALE)
-        kind = "home" if slot.is_home else slot.kind
-        state = g.Save()
+    def _paint_slot(self, g, slot, idx, ht):
+        d = _load_gdip()
+        path, (ax, ay), bounds, width = self._slot_geometry(idx)
+        colors = self._ring_colors or {}
+        base = SECTOR_HOME if slot.is_home else SECTOR
+        top = _mix_hex(base, "#394542", ht)
+        bottom = _mix_hex(base, "#2c3034", ht)
+        gradient = d["LinearGradientBrush"](
+            d["RectangleF"](bounds.Left - 1, bounds.Top - 1, bounds.Width + 2, bounds.Height + 2),
+            _argb(top, self._fill_alpha), _argb(bottom, self._fill_alpha), 76.0,
+        )
         try:
-            g.TranslateTransform(0, -13)
-            g.ScaleTransform(ICON_SCALE, ICON_SCALE)
-            for p in self._icon_paths(kind):
-                g.DrawPath(pen, p)
-            if kind == "service":
-                g.DrawLine(pen, -7.0, -2.0, 7.0, -2.0)
-            elif kind not in ("home", "script", "launch"):
-                g.DrawLine(pen, -2.5, -3.0, 2.5, -3.0)
-                g.DrawLine(pen, -2.5, 0.5, 2.5, 0.5)
+            if ht:
+                for thickness, alpha in ((12., .045), (8., .08), (4., .16)):
+                    g.DrawPath(self._pen(REFLECTION, thickness, round(ht * alpha, 3)), path)
+            g.FillPath(gradient, path)
         finally:
-            g.Restore(state)
+            gradient.Dispose()
+        outlines = colors.get("outlines", ())
+        adaptive = colors.get("mode") == "light" or (idx < len(outlines) and outlines[idx])
+        edge = "#50655f" if slot.is_home else ("#555961" if adaptive else "#41434c")
+        g.DrawPath(self._pen(_mix_hex(edge, "#a0e6d7", ht), 1.2), path)
+        ink = _mix_hex(TEXT, "#fafbfd", ht)
+        if slot.is_home:
+            house = [(0, -15), (15, -3), (15, 15), (5, 15), (5, 3),
+                     (-5, 3), (-5, 15), (-15, 15), (-15, -3)]
+            g.DrawPolygon(self._pen(MINT, 3.), _ptf([(ax + x, ay + y) for x, y in house]))
+        else:
+            image = self._image_for_slot(slot.svg)
+            if image is not None and slot.id not in self._err:
+                g.DrawImage(image, d["RectangleF"](ax - 22., ay - 22., 44., 44.))
+            else:
+                self._draw_label(g, self._err.get(slot.id) or slot.name or slot.id, ax, ay, width, ink)
+        status_ink = None
+        if slot.id in self._err or slot.status in ("failed", "crashed"):
+            status_ink = TEXT_ERR
+        elif slot.id in self._busy or slot.status in ("starting", "stopping"):
+            status_ink = "#eaba7e"
+        elif slot.status == "running":
+            status_ink = TEXT_RUNNING
+        if status_ink:
+            g.FillEllipse(self._brush(status_ink), d["RectangleF"](ax - 3., ay + 25., 6., 6.))
+
+    def _prune_images(self):
+        used = {slot.svg for slot in self._slots if slot.svg}
+        for key in list(self._svg_images):
+            if key not in used:
+                image = self._svg_images.pop(key)
+                if image is not None:
+                    image.Dispose()
+
+    def _image_for_slot(self, svg):
+        if not svg:
+            return None
+        key = svg
+        if key not in self._svg_images:
+            png = self._svg_snapshot.get(svg)
+            if not png:
+                return None
+            d = _load_gdip()
+            stream = d["MemoryStream"](d["Array"][d["Byte"]](png))
+            try:
+                original = d["Bitmap"](stream)
+                try:
+                    self._svg_images[key] = d["Bitmap"](original)
+                finally:
+                    original.Dispose()
+            except Exception as exc:
+                log(f"圆环 PNG 使用文字回退：{type(exc).__name__}")
+                self._svg_images[key] = None
+            finally:
+                stream.Dispose()
+        return self._svg_images[key]
 
     def _string_format(self):
         if self._fmt is None:
@@ -2013,117 +2233,58 @@ class RingDock:
             self._fmt = fmt
         return self._fmt
 
-    def _label_text(self, slot) -> str:
-        """截断后的显示文本，缓存起来。
-
-        两道尺子，先按字数再按像素：
-        1. **字数**：中文算 2 单位、其他算 1 单位，上限 5 个汉字（10 单位）。
-           这是用户要的硬规则 —— 不能让 6 个汉字靠"像素刚好放得下"就全显示。
-        2. **像素**：字数过关但字形偏宽的（比如全大写的英文），再用弧长砍。
-        以前每帧都 MeasureString 一遍，七字的中文名要循环 7 次，8 块就是
-        几十次测量，比画扇形本身还贵。现在只算一次，结果进缓存。
-        """
-        raw = self._err.get(slot.id) or slot.name or slot.id or ""
-        key = (slot.id, self._count, raw)
-        got = self._label_cache.get(key)
-        if got is not None:
-            return got
-
+    def _label_lines(self, raw, width):
+        raw = " ".join(raw.split())
+        key = raw, width
+        lines = self._label_cache.get(key)
+        if lines is not None:
+            return lines
         d = _load_gdip()
-        g = self._graphics
-        fmt = self._string_format()
-        font = self._font()
-        pt = d["PointF"](0.0, 0.0)
+        pos = d["PointF"](0., 0.)
+        font, fmt = self._font(), self._string_format()
 
-        def width(t):
-            try:
-                return g.MeasureString(t, font, pt, fmt).Width
-            except Exception:
-                return 0.0
+        def measure(text):
+            return self._graphics.MeasureString(text, font, pos, fmt).Width
 
-        # ---- 第一道：字数 ----
-        budget_units = NAME_MAX_HAN * 2
-        units = 0
-        cut = ""
-        for ch in raw:
-            u = 2 if ord(ch) > 0x2E7F else 1
-            if units + u > budget_units:
-                break
-            units += u
-            cut += ch
-        out = raw if cut == raw else cut + "…"
+        def fit(text, suffix=""):
+            low, high = 0, len(text)
+            while low < high:
+                mid = (low + high + 1) // 2
+                if measure(text[:mid] + suffix) <= width:
+                    low = mid
+                else:
+                    high = mid - 1
+            return low
 
-        # ---- 第二道：像素 ----
-        # 容差 1px：预算本身就是"5 字 + 省略号"量出来的，正好等于预算的文本
-        # 会因为浮点误差被判成超宽，第 5 个字就被挤掉。
-        limit = self._label_width() + 1.0
-        while out.endswith("…") and len(out) > 1 and width(out) > limit:
-            out = out[:-2] + "…"
+        if measure(raw) <= width:
+            lines = (raw,)
+        else:
+            first = max(1, fit(raw))
+            boundary = raw.rfind(" ", 0, first + 1)
+            if boundary > 0 and (measure(raw[boundary + 1:]) <= width or boundary >= first * 0.6):
+                first = boundary
+            rest = raw[first:].lstrip()
+            if measure(rest) > width:
+                rest = rest[:fit(rest, "…")].rstrip() + "…"
+            lines = (raw[:first].rstrip(), rest)
+        self._label_cache[key] = lines
+        return lines
 
-        self._label_cache[key] = out
-        return out
-
-    def _label_width(self) -> float:
-        """文字可用的最大宽度：弧长和「5 个汉字」取更小的那个。
-
-        用 5 个汉字的**实际像素宽度**当尺子，而不是数字符 —— 这样中英文自动
-        等效：10 个英文字符和 5 个汉字占同样宽，换字号也不用改常量。
-        """
-        half = min(360.0 / max(1, self._count) / 2 - SECTOR_GAP_DEG, MAX_HALF)
-        # 边距只留 2px：中文省略号是全角，和汉字一样宽，留 5px 的话
-        # "5 个字 + 省略号" 刚好放不下，第 5 个字会被挤掉。
-        arc = (half * 2 * math.pi / 180.0) * CONTENT_R - 4.0
-        return max(28.0, min(arc, self._name_budget_px()))
-
-    def _name_budget_px(self) -> float:
-        """5 个汉字 + 一个省略号的宽度。
-
-        省略号要单独算进去 —— 否则 7 字的名字只能显示 4 字加省略号，
-        看着像"明明还能再放一个字"。加上省略号之后，超长的名字能显示满
-        5 个字，正好卡在用户说的"5 个字以内"。
-        """
-        if self._budget_px is not None:
-            return self._budget_px
-        g = self._graphics
-        if g is None:
-            return 9999.0
+    def _draw_label(self, g, text, x, y, width, ink):
         d = _load_gdip()
-        try:
-            font = self._font()
-            fmt = self._string_format()
-            pt = d["PointF"](0.0, 0.0)
-            w5 = g.MeasureString("永" * NAME_MAX_HAN, font, pt, fmt).Width
-            ell = g.MeasureString("…", font, pt, fmt).Width
-            self._budget_px = w5 + ell
-        except Exception:
-            self._budget_px = 9999.0
-        return self._budget_px
-
-    def _draw_label(self, g, slot, ht) -> None:
-        d = _load_gdip()
-        text = self._label_text(slot)
-        hexcolor = (
-            (self._ring_colors or {}).get("text_err", TEXT_ERR)
-            if slot.id in self._err
-            else self._fg_color(slot, ht, icon=False)
-        )
-        max_px = self._label_width()
-        g.DrawString(
-            text,
-            self._font(),
-            self._brush(hexcolor),
-            d["RectangleF"](-max_px / 2, 5.0, max_px, 20.0),
-            self._string_format(),
-        )
+        lines = self._label_lines(text, width)
+        for i, line in enumerate(lines):
+            center = y + (i - (len(lines) - 1) / 2) * 18
+            g.DrawString(line, self._font(), self._brush(ink),
+                         d["PointF"](x, center), self._string_format())
 
     _font_obj = None
 
     def _font(self):
         if RingDock._font_obj is None:
             d = _load_gdip()
-            # 10pt ≈ 13.3px，加粗。11px 常规体在圆环上偏细，扫一眼分不清名字。
             RingDock._font_obj = d["Font"](
-                "Microsoft YaHei UI", 10.0, d["FontStyle"].Bold, d["GraphicsUnit"].Point
+                "Microsoft YaHei UI", 13.0, d["FontStyle"].Regular, d["GraphicsUnit"].Pixel
             )
         return RingDock._font_obj
 
@@ -2182,8 +2343,13 @@ class RingDock:
         self._release_hires()
         self._reset_arc_layout()
         self._free_surface()
-        try:
-            if self._font_obj is not None:
-                pass  # 进程级共享，留给解释器回收
-        except Exception:
-            pass
+        self._clear_materials()
+        for image in self._svg_images.values():
+            if image is not None:
+                image.Dispose()
+        self._svg_images.clear()
+        if self._fmt is not None:
+            self._fmt.Dispose()
+            self._fmt = None
+        self._tooltip = 0
+        self._tool_info = None

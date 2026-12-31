@@ -18,6 +18,15 @@ from desktop_lifecycle import DesktopInstance, MainWindowStartup, WindowsInstanc
 
 
 class MainWindowStartupTests(unittest.TestCase):
+    def test_idle_timeout_only_creates_a_hidden_window(self):
+        startup = MainWindowStartup()
+        shown = Mock()
+        self.assertFalse(startup.wait_for_window(hidden=True, preload_after=0))
+        self.assertEqual(startup.page_ready(False, shown), (False, None))
+        shown.assert_not_called()
+        self.assertTrue(startup.request_show())
+        shown.assert_called_once()
+
     def test_show_requests_coalesce_and_survive_a_panel_request(self):
         startup = MainWindowStartup()
         shown = []
@@ -158,6 +167,7 @@ class DesktopStartupIntegrationTests(unittest.TestCase):
             return {"ok": True}
         with (
             patch.object(desktop.App, "start_hotkey") as register,
+            patch.object(desktop, "read_settings", return_value={}),
             patch.object(desktop, "warm_ring_backend", side_effect=lambda app: warmed.set()),
             patch.object(desktop, "port_open", return_value=True),
             patch.object(desktop, "hub_health", side_effect=check_hub),
@@ -178,9 +188,10 @@ class DesktopStartupIntegrationTests(unittest.TestCase):
         startup = MainWindowStartup()
         startup.request_panel(True)
         owner = threading.get_ident()
-        window = SimpleNamespace(
-            events=SimpleNamespace(shown=Event(), loaded=Event(), closing=Event()),
-        )
+        window = SimpleNamespace(events=SimpleNamespace(
+            before_show=Event(), shown=Event(), loaded=Event(), closing=Event(),
+        ), native=Mock())
+        window.native.Handle.ToInt64.return_value = 123
 
         def create_window(*_, hidden, **_options):
             self.assertTrue(hidden)
@@ -192,6 +203,7 @@ class DesktopStartupIntegrationTests(unittest.TestCase):
 
         def start(**_options):
             self.assertEqual(threading.get_ident(), owner)
+            window.events.before_show.callback()
             window.events.shown.callback()
             window.events.loaded.callback()
 
@@ -201,8 +213,11 @@ class DesktopStartupIntegrationTests(unittest.TestCase):
             patch.object(desktop, "WEBVIEW_DATA", Path(temporary)),
             patch.object(desktop, "read_settings", return_value={}),
             patch.object(desktop, "warm_ring_backend"),
+            patch.object(desktop, "load_clr"),
+            patch.object(desktop, "user32") as native,
             patch.object(desktop, "log"),
         ):
+            native.GetWindowLongW.return_value = desktop.WS_EX_NOACTIVATE | desktop.WS_EX_APPWINDOW
             app = desktop.App(args.port, args.host, startup)
             app.tray.ensure = Mock()
             app.start_hotkey = Mock()
@@ -215,8 +230,52 @@ class DesktopStartupIntegrationTests(unittest.TestCase):
             desktop.run_webview(args, app, webview)
 
         webview.create_window.assert_called_once()
+        self.assertFalse(webview.create_window.call_args.kwargs["focus"])
+        self.assertTrue(window.focus)
+        self.assertEqual([args.args for args in native.EnableWindow.call_args_list], [(123, False), (123, True)])
+        self.assertEqual([args.args[-1] for args in native.SetWindowLongW.call_args_list], [
+            desktop.WS_EX_NOACTIVATE | desktop.WS_EX_TOOLWINDOW, desktop.WS_EX_APPWINDOW,
+        ])
         app._show_main_ready.assert_called_once()
         app.open_dock.assert_called_once_with(force_panel=True)
+
+    def test_preload_setting_selects_idle_timeout_or_on_demand(self):
+        import desktop
+
+        args = SimpleNamespace(hidden=True, auto_close=0)
+        for settings, timeout in [({}, desktop.HOME_PRELOAD_DELAY), ({"preloadHome": False}, None)]:
+            with self.subTest(settings=settings), patch.object(desktop, "read_settings", return_value=settings):
+                app = Mock()
+                app.startup.wait_for_window.return_value = None
+                webview = Mock()
+                desktop.run_webview(args, app, webview)
+                app.tray.ensure.assert_called_once_with(app)
+                app.startup.wait_for_window.assert_called_once_with(hidden=True, preload_after=timeout)
+                webview.create_window.assert_not_called()
+
+    def test_first_show_samples_before_reveal_and_reuses_visible_palette(self):
+        import desktop
+
+        order = []
+        with (
+            patch.object(desktop, "read_settings", return_value={}),
+            patch.object(desktop, "user32"), patch.object(desktop, "log"),
+        ):
+            app = desktop.App(1, "127.0.0.1", MainWindowStartup())
+            app.main = Mock()
+            app.main.show.side_effect = lambda: order.append("show")
+            app.main_hwnd = Mock(return_value=123)
+            app._window_region_rect = Mock(return_value=(20, 40, 900, 600))
+            app._sample_palette = Mock(side_effect=lambda *_: order.append("sample") or {"bg": "#112233"})
+            app._apply_web_theme = Mock(side_effect=lambda *_: order.append("theme"))
+            app._paint_form_backdrop = Mock()
+            app.call_main_js = Mock()
+            app._main_visible_now = Mock(return_value=True)
+            app.startup.page_ready(False, app._show_main_ready)
+            app.show_main()
+            app.show_main()
+            self.assertEqual(order, ["sample", "theme", "show", "show"])
+            app._sample_palette.assert_called_once_with("main", (20, 40, 900, 600))
 
 
 if __name__ == "__main__":

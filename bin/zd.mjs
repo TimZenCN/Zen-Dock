@@ -80,6 +80,9 @@ const COMMANDS = {
       '不带任何参数：逐项询问，适合手动登记。\n带参数：直接写入，适合脚本和 AI 调用。\n\n' +
       'service 选项：\n' +
       '  --name <名称>        显示名，默认同 id\n' +
+      '  --short-name <名称>  圆环里的短名称\n' +
+      '  --dock-svg <文件>    静态 SVG 图标（最大 64 KiB）\n' +
+      '  --dock-svg-enabled <true|false>  图标显示开关\n' +
       '  --cmd <命令>         必填，如 node / python / npm\n' +
       '  --args "<参数>"      参数，空格分隔，含空格的用引号\n' +
       '  --cwd <目录>         工作目录\n' +
@@ -107,10 +110,11 @@ const COMMANDS = {
     usage: 'zd edit <id> --字段 值 …',
     detail:
       '可改字段跟类型有关：\n' +
-      '  service: name cmd args cwd port url enabled\n' +
-      '  script:  name shell path cwd enabled\n' +
-      '  page:    name dir entry enabled\n' +
-      '  launch:  name target enabled（重复 --target 替换整份列表）\n\n' +
+      '  所有类型：name short-name dock-svg dock-svg-enabled clear-dock-svg enabled\n' +
+      '  service: cmd args cwd port url urlFrom startTimeoutMs\n' +
+      '  script:  shell path cwd\n' +
+      '  page:    dir entry\n' +
+      '  launch:  target（重复 --target 替换整份列表）\n\n' +
       '不给字段时只列出能改什么。正在运行的项改完要 zd restart 才生效。',
   },
   rm: {
@@ -129,7 +133,13 @@ const COMMANDS = {
       '  closeAction   quit / tray         关窗口时退出还是最小化到托盘\n' +
       '  browser       <浏览器路径>         空 = 自动（优先 Chrome）\n' +
       '  hotkey        <组合键>            唤出拓展坞，如 alt+x（重启外壳生效）\n' +
-      '  autoStart     true / false        开机自启（写注册表）\n\n' +
+      '  autoStart     true / false        开机自启（写注册表）\n' +
+      '  dockItems     JSON 数组或 null    圆环快捷项 ID\n' +
+      '  dockMode      ring / panel        快捷坞类型\n' +
+      '  dockAnimMs    100~800             动画节奏（毫秒）\n' +
+      '  animations    full / reduced / off 动画模式\n' +
+      '  clickSound    true / false        点击音效\n' +
+      '  preloadHome   true / false        静默启动后预热主页\n\n' +
       '例：zd settings browser="C:/Program Files/Google/Chrome/Application/chrome.exe"',
   },
   up: {
@@ -187,6 +197,9 @@ const VALUE_FLAGS = new Set([
   'browser',
   'openMode',
   'closeAction',
+  'dock-svg',
+  'dock-svg-enabled',
+  'short-name',
 ]);
 
 const SHORT_FLAGS = {

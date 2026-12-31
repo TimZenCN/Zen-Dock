@@ -237,10 +237,11 @@ class MainWindowStartup:
             self._requested.set()
             return False
 
-    def wait_for_window(self, *, hidden: bool) -> bool | None:
+    def wait_for_window(self, *, hidden: bool, preload_after: float | None = None) -> bool | None:
         """返回首次窗口的可见性，退出已请求时返回 None。"""
         if hidden:
-            self._requested.wait()
+            # 超时只触发后台创建；可见性始终由真正的主页请求决定。
+            self._requested.wait(timeout=preload_after)
         with self._lock:
             return None if self._quitting else not hidden or self._pending_show
 

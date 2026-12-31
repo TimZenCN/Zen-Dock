@@ -107,6 +107,12 @@ step('桌面主题', () => {
 // ---- 隔离端到端 ----
 
 if (process.argv.includes('--all')) {
+  step('SVG 图标与 CLI 在线离线配置', () => runTest('dock-svg.mjs'));
+  if (process.platform === 'win32' && existsSync(VENV_PY)) {
+    for (const file of ['test_svg_icon.py', 'test_ring_style.py']) {
+      step(file, () => run(VENV_PY, [path.join('test-scripts', file)]));
+    }
+  }
   step('hub 身份识别与安全重启', () => runTest('hub-identity.mjs'));
   step('条目生命周期 HTTP', () => runTest('item-lifecycle.mjs'));
   step('日志订阅 HTTP 与客户端', () => runTest('log-streams.mjs'));

@@ -144,7 +144,7 @@ class Element {
     this.children = [];
     this.dataset = {};
     this.style = { setProperty() {} };
-    this.classList = { add() {}, remove() {} };
+    this.classList = { add() {}, remove() {}, contains() { return false; } };
     this.scrollHeight = this.scrollTop = this.clientHeight = 0;
     this.text = '';
   }
@@ -153,6 +153,9 @@ class Element {
   get textContent() { return this.text + this.children.map((node) => node.textContent).join(''); }
   set textContent(value) { this.children = []; this.text = value; }
   appendChild(element) { this.children.push(element); return element; }
+  setAttribute(name, value) { this[name] = String(value); }
+  scrollIntoView() {}
+  insertBefore(element, before) { this.children.splice(before ? this.children.indexOf(before) : this.children.length, 0, element); }
   addEventListener() {}
   remove() {}
 }
@@ -184,19 +187,25 @@ async function testPanel() {
   }
 
   const window = { innerWidth: 1200, addEventListener() {} };
+  const panelItems = [...items, {
+    id: 'build', name: '构建脚本', kind: 'script', path: 'build.ps1',
+    params: [{ name: 'target', type: 'text', default: 'debug' }],
+  }];
   const panel = renderPanel();
   const [, clientScript] = Array.from(panel.matchAll(/<script>([\s\S]*?)<\/script>/g), (match) => match[1]);
   vm.runInNewContext(clientScript, {
     window,
     document,
     EventSource,
-    fetch: async () => ({ ok: true, json: async () => ({ items }) }),
+    fetch: async () => ({ ok: true, json: async () => ({ items: panelItems }) }),
     setInterval() {},
   });
   await turn();
 
-  window.__zenDock.openDrawer('a');
   const a = streams.get('/api/items/a/logs/stream');
+  assert.ok(a, '双栏布局自动选中第一项并订阅日志');
+  window.__zenDock.openDrawer('a');
+  assert.equal(streams.get('/api/items/a/logs/stream'), a, '重复选择同一项复用订阅');
   const log = byId('log');
   const entry = (text) => ({ ts: 0, stream: 'out', text });
   a.emit('log', entry('visible a'));
@@ -214,10 +223,32 @@ async function testPanel() {
   assert.equal(log.textContent, '');
   b.emit('log', entry('after clear'));
   assert.match(log.textContent, /after clear/);
-  byId('overlay').onclick();
-  assert.ok(b.closed);
+  const search = byId('search');
+  search.value = 'missing';
+  search.oninput();
+  assert.ok(b.closed, '筛选结果为空时取消订阅');
+  assert.equal(byId('noSelection').hidden, false);
   b.emit('log', entry('stale b'));
   assert.doesNotMatch(log.textContent, /stale b/);
+  search.value = '';
+  search.oninput();
+  assert.equal(byId('noSelection').hidden, true);
+  const resumed = streams.get('/api/items/a/logs/stream');
+  assert.notEqual(resumed, a, '清空筛选后重新订阅首项');
+  resumed.emit('log', entry('resumed a'));
+  assert.match(log.textContent, /resumed a/);
+  assert.doesNotMatch(log.textContent, /after clear/);
+
+  search.value = '构建脚本';
+  search.oninput();
+  assert.equal(byId('drawer').dataset.tab, 'info');
+  const param = () => byId('dside').children.flatMap((row) => row.children)
+    .find((field) => field.dataset.param === 'target');
+  assert.equal(param()?.value, 'debug', '脚本参数输入框已挂载');
+  param().value = 'release';
+  window.__zenDock.reload();
+  await turn();
+  assert.equal(param()?.value, 'release', '状态刷新保留未提交的脚本参数');
 }
 
 await testHub();
