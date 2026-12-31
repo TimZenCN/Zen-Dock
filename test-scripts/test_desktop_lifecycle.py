@@ -1,5 +1,6 @@
 """隔离验证桌面启动交接和单实例回环唤醒。"""
 
+import io
 import json
 import os
 import socket
@@ -156,6 +157,15 @@ class DesktopInstanceTests(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "win32", "desktop module requires Win32")
 class DesktopStartupIntegrationTests(unittest.TestCase):
+    def test_startup_log_handles_redirected_windows_output(self):
+        import desktop
+
+        for encoding, expected in (("cp1252", r"\u7aef\u53e3"), ("utf-8", "端口")):
+            with self.subTest(encoding=encoding), io.TextIOWrapper(io.BytesIO(), encoding=encoding) as out:
+                with patch.object(sys, "stdout", out):
+                    desktop.log("端口 7717")
+                self.assertIn(expected + " 7717", out.buffer.getvalue().decode(encoding))
+
     def test_hotkey_and_ring_do_not_wait_for_hub(self):
         import desktop
         startup = MainWindowStartup()

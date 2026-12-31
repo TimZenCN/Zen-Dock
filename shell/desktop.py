@@ -122,7 +122,13 @@ def setup_logging() -> None:
 
 
 def log(msg: str) -> None:
-    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+    line = f"[{time.strftime('%H:%M:%S')}] {msg}"
+    try:
+        print(line, flush=True)
+    except UnicodeEncodeError:
+        # Redirected stdout can use a legacy Windows code page. A diagnostic
+        # message must not turn a successful startup into a launch failure.
+        print(line.encode("ascii", "backslashreplace").decode("ascii"), flush=True)
 
 
 def alert(title: str, text: str) -> None:
